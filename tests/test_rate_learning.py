@@ -17,50 +17,98 @@ class RateLearningTests(unittest.TestCase):
     def setUp(self):
         self.t = datetime(2026, 11, 21, 0, 0, tzinfo=timezone.utc)
 
+    def observe(self, learner, key, soc, minutes, charging=True, eligible=True, soc_minutes=None):
+        at = self.t + timedelta(minutes=minutes)
+        soc_at = self.t + timedelta(minutes=soc_minutes) if soc_minutes is not None else at
+        learner.observe(session_id=key, soc=soc, charging=charging, at=at,
+                        soc_at=soc_at, eligible=eligible)
+
+    def session(self, learner, key, start, end, minutes):
+        self.observe(learner, key, start, 0)
+        self.observe(learner, key, end, minutes)
+        # Later power/OFF verification must not add time to the sample.
+        self.observe(learner, key, end, minutes + 5, charging=False, soc_minutes=minutes)
+        self.assertTrue(learner.finish(session_id=key, target_reached=True))
+
     def test_default_nominal_7_effective_6_5(self):
         self.assertAlmostEqual(module.effective_fallback_kw(7), 6.5)
 
-    def test_learning_and_persistence(self):
+    def test_completed_session_learning_and_persistence(self):
         learner = RateLearner()
-        self.assertFalse(learner.observe(soc=40, charging=True, at=self.t))
-        self.assertTrue(learner.observe(soc=45, charging=True, at=self.t + timedelta(minutes=30)))
+        self.session(learner, "one", 52, 80, 180)
         self.assertIsNone(learner.learned_rate)
-        self.assertTrue(learner.observe(soc=50, charging=True, at=self.t + timedelta(minutes=60)))
-        self.assertAlmostEqual(learner.learned_rate, 10.0)
+        self.session(learner, "two", 40, 80, 250)
+        self.assertIsNone(learner.learned_rate)
+        self.session(learner, "three", 60, 80, 120)
+        self.assertAlmostEqual(learner.learned_rate, 88 * 60 / 550)
+        self.assertEqual(learner.samples[0]["minutes"], 180)
+        self.assertEqual(len(learner.samples), 3)
         restored = RateLearner.from_storage(learner.to_storage())
         self.assertEqual(restored.samples, learner.samples)
         self.assertFalse(restored.active)
 
-    def test_short_switching_does_not_create_samples(self):
+    def test_no_sample_until_session_finishes(self):
         learner = RateLearner()
-        learner.observe(soc=42, charging=True, at=self.t)
-        learner.observe(soc=43, charging=False, at=self.t + timedelta(minutes=5))
-        learner.observe(soc=45, charging=True, at=self.t + timedelta(minutes=6))
-        learner.observe(soc=46, charging=False, at=self.t + timedelta(minutes=10))
+        self.observe(learner, "one", 40, 0)
+        self.observe(learner, "one", 50, 60)
+        self.observe(learner, "one", 65, 150)
+        self.assertEqual(learner.samples, [])
+        self.assertTrue(learner.finish(session_id="one", target_reached=True))
+        self.assertEqual(len(learner.samples), 1)
+        self.assertFalse(learner.finish(session_id="one", target_reached=True))
+
+    def test_short_or_incomplete_session_rejected(self):
+        learner = RateLearner()
+        self.observe(learner, "short", 42, 0)
+        self.observe(learner, "short", 46, 20)
+        self.assertFalse(learner.finish(session_id="short", target_reached=True))
+        self.observe(learner, "missed", 40, 30)
+        self.observe(learner, "missed", 70, 210)
+        self.assertFalse(learner.finish(session_id="missed", target_reached=False))
         self.assertEqual(learner.samples, [])
 
-    def test_stop_breaks_session(self):
+    def test_excludes_near_full_taper_and_stop_delay(self):
         learner = RateLearner()
-        learner.observe(soc=40, charging=True, at=self.t)
-        learner.observe(soc=42, charging=False, at=self.t + timedelta(minutes=20))
-        learner.observe(soc=50, charging=True, at=self.t + timedelta(minutes=60))
-        self.assertEqual(learner.samples, [])
+        self.observe(learner, "full", 48, 0)
+        self.observe(learner, "full", 90, 260)
+        self.observe(learner, "full", 99, 350)
+        self.observe(learner, "full", 100, 390, charging=False)
+        self.assertTrue(learner.finish(session_id="full", target_reached=True))
+        self.assertEqual(learner.samples[0]["end_soc"], 90)
+        self.assertEqual(learner.samples[0]["minutes"], 260)
 
-    def test_exclude_near_full(self):
+    def test_interrupted_and_public_sessions_rejected(self):
         learner = RateLearner()
-        learner.observe(soc=86, charging=True, at=self.t)
-        learner.observe(soc=91, charging=True, at=self.t + timedelta(minutes=30))
-        self.assertEqual(learner.samples, [])
+        self.observe(learner, "paused", 40, 0)
+        self.observe(learner, "paused", 50, 60)
+        self.observe(learner, "paused", 50, 61, charging=False)
+        self.observe(learner, "paused", 50, 65)
+        self.observe(learner, "paused", 80, 250)
+        self.assertFalse(learner.finish(session_id="paused", target_reached=True))
+        self.observe(learner, "public", 40, 0)
+        self.observe(learner, "public", 60, 120, eligible=False)
+        self.observe(learner, "public", 80, 240)
+        self.assertFalse(learner.finish(session_id="public", target_reached=True))
 
-    def test_no_learning_without_soc_changes(self):
+    def test_no_sample_after_reset_in_current_session(self):
+        learner = RateLearner(blocked_id="current")
+        self.observe(learner, "current", 50, 0)
+        self.observe(learner, "current", 80, 180)
+        self.assertFalse(learner.finish(session_id="current", target_reached=True))
+
+    def test_ignores_legacy_storage_and_bad_rows(self):
+        restored = RateLearner.from_storage({"samples": [9.2, 8.0], "sessions": [
+            {"start_soc": 40, "end_soc": 80, "minutes": 0},
+            {"start_soc": 40, "end_soc": 99, "minutes": 250},
+        ]})
+        self.assertEqual(restored.samples, [])
+
+    def test_retains_last_ten_sessions(self):
         learner = RateLearner()
-        learner.observe(soc=60, charging=True, at=self.t)
-        learner.observe(soc=60, charging=True, at=self.t + timedelta(minutes=60))
-        self.assertEqual(learner.samples, [])
-
-    def test_untrusted_storage_ignored(self):
-        restored = RateLearner.from_storage({"samples": [9.2, -1, float("inf"), "8"]})
-        self.assertEqual(restored.samples, [9.2])
+        for i in range(12):
+            self.session(learner, str(i), 50, 80, 180)
+        self.assertEqual(len(learner.samples), 10)
+        self.assertEqual(learner.samples[0]["session_id"], "2")
 
 
 if __name__ == "__main__":

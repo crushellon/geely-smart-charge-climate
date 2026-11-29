@@ -1,91 +1,154 @@
-"""Pure, restart-safe battery SOC charging-rate learning.
-
-Only completed uninterrupted intervals with positive SOC gain are accepted.
-No vehicle controls and no dependency on a charger integration.
-"""
-
+"""Learn from completed, Geely-observed charging sessions, not short samples."""
 from dataclasses import dataclass, field
 from datetime import datetime
 from math import isfinite
-from statistics import median
 
-MAX_SAMPLES = 20
-MIN_INTERVAL_MINUTES = 15
-MAX_INTERVAL_MINUTES = 240
-MIN_GAIN_POINTS = 2
-MAX_SOC_FOR_NORMAL_LEARNING = 90
-MIN_VALID_SAMPLES = 2
+MAX_SESSIONS = 10
+MIN_SESSIONS = 3
+MIN_GAIN = 10
+MIN_MINUTES = 30
+MAX_MINUTES = 1440
+MAX_SOC = 90
+MAX_PAUSE_SECONDS = 120
 
 
 def effective_fallback_kw(rated_kw: float) -> float:
-    """Use an internal provisional battery-side effective power estimate."""
     if not isfinite(rated_kw) or not 1 <= rated_kw <= 22:
         raise ValueError("Charger power must be between 1 and 22 kW")
     return rated_kw * (6.5 / 7.0)
 
 
+def valid_soc(soc):
+    return isinstance(soc, (int, float)) and not isinstance(soc, bool) and isfinite(soc) and 0 <= soc <= 100
+
+
+def aware(at):
+    return isinstance(at, datetime) and at.tzinfo is not None and at.utcoffset() is not None
+
+
 @dataclass
 class RateLearner:
-    """Collect recent reliable SOC progression intervals."""
-    samples: list[float] = field(default_factory=list)
-    anchor_soc: float | None = None
-    anchor_at: datetime | None = None
-    active: bool = False
+    """One observation window per controller-owned home charging session.
 
-    def observe(self, *, soc: float | None, charging: bool, at: datetime) -> bool:
-        """Observe one HA state update; return True if a sample was saved.
+    Anchor at first confirmed Geely charging activity; end at last actual SOC
+    increase at or below 90%, not at the subsequent STOP verification.
+    Commit only when the owner reports target reached and charging stopped.
+    In-progress sessions are never restored across HA restart.
+    """
+    samples: list[dict] = field(default_factory=list)
+    session_id: str | None = None
+    start_soc: float | None = None
+    start_at: datetime | None = None
+    last_soc: float | None = None
+    end_soc: float | None = None
+    end_at: datetime | None = None
+    pause_at: datetime | None = None
+    blocked_id: str | None = None
+    last_rejection: str | None = None
 
-        The caller must only supply timestamps when actual source state events
-        arrive, not periodic polling. Gaps/interruptions reset the anchor.
-        """
-        if at.tzinfo is None or at.utcoffset() is None:
+    @property
+    def active(self):
+        return self.session_id is not None
+
+    def cancel(self, reason, session_id=None):
+        self.blocked_id = session_id or self.session_id or self.blocked_id
+        self.session_id = None
+        self.start_soc = self.start_at = self.last_soc = None
+        self.end_soc = self.end_at = self.pause_at = None
+        self.last_rejection = reason
+
+    def observe(self, *, session_id, soc, charging, at, soc_at=None, eligible=True):
+        if not aware(at):
             raise ValueError("Timestamp must be timezone-aware")
-        valid = soc is not None and isfinite(soc) and 0 <= soc <= 100
-        if not charging or not valid:
-            self.anchor_soc = None
-            self.anchor_at = None
-            self.active = False
+        if not eligible or not valid_soc(soc) or charging is None:
+            if self.active:
+                self.cancel("Ineligible session or unavailable Geely data", session_id)
+            return
+        if not session_id or session_id == self.blocked_id:
+            return
+        if self.active and self.session_id != session_id:
+            self.cancel("Previous session did not finish")
+        if not self.active:
+            if not charging:
+                return
+            self.session_id = session_id
+            self.start_soc = self.last_soc = self.end_soc = float(soc)
+            self.start_at = self.end_at = at
+            self.pause_at = None
+            return
+        if at < self.start_at or soc < self.last_soc:
+            self.cancel("SOC decreased or clock changed")
+            return
+        if not charging:
+            if self.pause_at is None:
+                self.pause_at = at
+        elif self.pause_at is not None:
+            if self.last_soc < MAX_SOC and (at - self.pause_at).total_seconds() >= MAX_PAUSE_SECONDS:
+                self.cancel("Charging interrupted before completion")
+                return
+            self.pause_at = None
+        if soc > self.last_soc:
+            self.last_soc = float(soc)
+            # Only the battery entity's actual change timestamp is useful.
+            # Later power events must not extend a constant SOC endpoint.
+            if (soc <= MAX_SOC and aware(soc_at)
+                    and self.start_at < soc_at <= at and soc_at > self.end_at):
+                self.end_soc = float(soc)
+                self.end_at = soc_at
+
+    def finish(self, *, session_id, target_reached):
+        if self.session_id != session_id or not self.active:
             return False
-        assert soc is not None
-        if not self.active or self.anchor_soc is None or self.anchor_at is None:
-            self.anchor_soc, self.anchor_at, self.active = soc, at, True
+        gain = self.end_soc - self.start_soc
+        minutes = (self.end_at - self.start_at).total_seconds() / 60
+        if not target_reached:
+            self.cancel("Session ended before target")
             return False
-        elapsed = (at - self.anchor_at).total_seconds() / 60
-        delta = soc - self.anchor_soc
-        if elapsed <= 0 or delta < 0 or elapsed > MAX_INTERVAL_MINUTES:
-            self.anchor_soc, self.anchor_at = soc, at
+        if gain < MIN_GAIN or not MIN_MINUTES <= minutes <= MAX_MINUTES:
+            self.cancel("Insufficient qualifying SOC gain or duration")
             return False
-        if elapsed < MIN_INTERVAL_MINUTES or delta < MIN_GAIN_POINTS:
+        rate = gain * 60 / minutes
+        if not 0 < rate <= 40:
+            self.cancel("Implausible session rate")
             return False
-        if soc > MAX_SOC_FOR_NORMAL_LEARNING:
-            # Near-full top-off may be tapered; do not distort normal scheduling.
-            self.anchor_soc, self.anchor_at = soc, at
-            return False
-        rate = delta * 60 / elapsed
-        self.anchor_soc, self.anchor_at = soc, at
-        if not (0 < rate <= 40):
-            return False
-        # A single distorted Geely update cannot skew the moving median.
-        self.samples.append(rate)
-        del self.samples[:-MAX_SAMPLES]
+        self.samples.append({
+            "session_id": session_id, "start_soc": self.start_soc,
+            "end_soc": self.end_soc, "minutes": minutes, "gain": gain,
+            "rate": rate, "start_at": self.start_at.isoformat(),
+            "end_at": self.end_at.isoformat(),
+        })
+        del self.samples[:-MAX_SESSIONS]
+        self.cancel(None)
         return True
 
     @property
-    def learned_rate(self) -> float | None:
-        """Use a robust median only after several valid observations."""
-        return median(self.samples) if len(self.samples) >= MIN_VALID_SAMPLES else None
+    def learned_rate(self):
+        if len(self.samples) < MIN_SESSIONS:
+            return None
+        return sum(s["gain"] for s in self.samples) * 60 / sum(s["minutes"] for s in self.samples)
 
-    def to_storage(self) -> dict:
-        """Persist valid samples only, never assume an active session survived restart."""
-        return {"samples": list(self.samples)}
+    def to_storage(self):
+        return {"sessions": list(self.samples)}
 
     @classmethod
-    def from_storage(cls, payload: dict | None) -> "RateLearner":
-        values = (payload or {}).get("samples", [])
-        if not isinstance(values, list):
-            return cls()
-        clean = [
-            float(v) for v in values
-            if isinstance(v, (int, float)) and isfinite(v) and 0 < v <= 40
-        ]
-        return cls(samples=clean[-MAX_SAMPLES:])
+    def from_storage(cls, payload):
+        rows = (payload or {}).get("sessions", [])
+        clean = []
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    start, end, minutes = row["start_soc"], row["end_soc"], row["minutes"]
+                    if not (valid_soc(start) and valid_soc(end) and end <= MAX_SOC
+                            and isinstance(minutes, (int, float)) and isfinite(minutes)
+                            and MIN_MINUTES <= minutes <= MAX_MINUTES
+                            and end - start >= MIN_GAIN):
+                        continue
+                    gain = end - start
+                    rate = gain * 60 / minutes
+                    if 0 < rate <= 40:
+                        clean.append({**row, "gain": gain, "rate": rate})
+                except (KeyError, TypeError, ValueError):
+                    continue
+        return cls(samples=clean[-MAX_SESSIONS:])

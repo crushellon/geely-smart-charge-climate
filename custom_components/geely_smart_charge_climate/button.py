@@ -13,6 +13,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         EmergencyActionButton(entry, "release"),
         *[ManualClimateButton(entry, action) for action in
           ("Cool", "Warm", "custom", "off")],
+        ResetChargeLearningButton(entry),
     ])
 
 
@@ -91,3 +92,19 @@ class ManualClimateButton(ButtonEntity):
 
     async def async_press(self):
         await self.entry.runtime_data.async_manual_climate(self.action)
+
+
+class ResetChargeLearningButton(ButtonEntity):
+    """Clear session learning without affecting active charging or schedules."""
+    _attr_has_entity_name = True
+    _attr_name = "Reset charge learning"
+    _attr_icon = "mdi:restart"
+
+    def __init__(self, entry):
+        self.entry = entry
+        self._attr_unique_id = f"{entry.entry_id}_reset_charge_learning"
+
+    async def async_press(self):
+        learning = getattr(self.entry.runtime_data, "rate_learning_sensor", None)
+        if learning is not None:
+            await learning.async_reset_learning()

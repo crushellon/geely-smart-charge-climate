@@ -661,6 +661,9 @@ class LiveChargeController:
 
     def _finish(self, status, message):
         """Finish only after vehicle state indicates charging has stopped."""
+        learning = getattr(self, "rate_learning_sensor", None)
+        if learning is not None:
+            learning.finish_session(self.started_at, self.active_target, status)
         if self.started_at is not None and status in ("STOPPED", "COMPLETED", "INTERRUPTED"):
             self.push.charging_ended(
                 automatic=False, session_id=self.started_at.isoformat(),

@@ -203,7 +203,10 @@ class AutomaticChargeController:
             self.manual._notify()
 
     def _effective_kw(self):
-        """Use the existing real charging-rate learner when available."""
+        """Read the current learning provider directly, not stale UI attributes."""
+        learning = getattr(self.manual, "rate_learning_sensor", None)
+        if learning is not None:
+            return learning.effective_kw
         try:
             registry = er.async_get(self.hass)
             entity_id = registry.async_get_entity_id(
@@ -512,6 +515,10 @@ class AutomaticChargeController:
 
     def _release(self, state, message):
         self._last_release_owned = self.owned
+        if self.owned:
+            learning = getattr(self.manual, "rate_learning_sensor", None)
+            if learning is not None:
+                learning.finish_session(self.started_at, self.owned_target, state)
         if self.owned and self.owned_day and self.owned_deadline:
             if hasattr(self.manual, "push"):
                 if state in ("STOPPED", "COMPLETED", "INTERRUPTED"):
