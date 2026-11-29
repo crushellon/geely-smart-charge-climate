@@ -4,6 +4,8 @@ No charging or climate commands are issued by this module.
 """
 
 from datetime import timedelta
+from math import isfinite
+import logging
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
@@ -25,6 +27,8 @@ from .weekly_schedule import next_charge
 from .climate_schedule import next_event
 from .charge_climate import snapshot as linked_comfort_snapshot
 from .vehicle_activity import vehicle_activity
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -133,9 +137,85 @@ class GeelySimulationSensor(GeelyObservedBase):
         self._attr_unique_id = f"{entry.entry_id}_simulation_decision"
         self._rated_kw = float(entry.data.get(CONF_CHARGER_RATED_KW, DEFAULT_CHARGER_RATED_KW))
         self._learner = RateLearner()
-        # Deliberately start with clean learning data after removal of
-        # test-cycle/idle-power contamination. Legacy v1 samples are ignored.
-        self._store = Store(hass, 1, f"{DOMAIN}_{entry.entry_id}_rate_learning_geely_v2")
+        # Start fresh: short interval rates cannot be mixed with session data.
+        self._store = Store(hass, 1, f"{DOMAIN}_{entry.entry_id}_rate_learning_sessions_v3")
+        self._loaded_at = None
+
+    @property
+    def effective_kw(self):
+        rate = self._learner.learned_rate
+        return (rate * DEFAULT_USABLE_CAPACITY_KWH / 100 if rate is not None
+                else effective_fallback_kw(self._rated_kw))
+
+    def _owner(self):
+        runtime = self.entry.runtime_data
+        owner = runtime if runtime.owned else runtime.auto if runtime.auto.owned else None
+        started = owner.started_at if owner is not None else None
+        return started
+
+    def _eligible(self, started):
+        runtime = self.entry.runtime_data
+        return bool(started is not None and self._loaded_at is not None
+                    and started >= self._loaded_at and not runtime.public_mode()
+                    and not self.entry.options.get("emergency_stop", False)
+                    and runtime._raw("input_boolean.ev_emergency_stop") != "on")
+
+    def _telemetry(self):
+        battery = self.hass.states.get(self._battery)
+        switch = self.hass.states.get(self._switch)
+        soc = None
+        try:
+            soc = float(battery.state)
+        except (AttributeError, TypeError, ValueError):
+            pass
+        charging = None
+        stopped = False
+        if switch is not None and switch.state in ("on", "off"):
+            if self._power:
+                try:
+                    power = float(self.hass.states.get(self._power).state)
+                    if isfinite(power) and power >= 0:
+                        charging = switch.state == "on" and power >= 1.0
+                        stopped = switch.state == "off" and power <= 0.25
+                except (AttributeError, TypeError, ValueError):
+                    pass
+            else:
+                charging = switch.state == "on"
+                stopped = switch.state == "off"
+        return soc, charging, stopped, getattr(battery, "last_changed", None)
+
+    def _observe_session(self, started=None):
+        started = started or self._owner()
+        soc, charging, _, soc_at = self._telemetry()
+        self._learner.observe(
+            session_id=started.isoformat() if started else None,
+            soc=soc, charging=charging, at=dt_util.now(), soc_at=soc_at,
+            eligible=self._eligible(started),
+        )
+
+    def finish_session(self, started, target, status):
+        """Called by charge owner before it releases a completed session."""
+        if started is None:
+            return
+        try:
+            self._observe_session(started)
+            soc, _, stopped, _ = self._telemetry()
+            reached = (stopped and status in ("STOPPED", "COMPLETED")
+                       and self._eligible(started) and soc is not None
+                       and isfinite(soc) and target is not None
+                       and (soc >= target or (target == 100 and soc >= 99)))
+            if self._learner.finish(session_id=started.isoformat(), target_reached=reached):
+                self._store.async_delay_save(self._learner.to_storage, 5)
+            self.async_write_ha_state()
+        except Exception:
+            # Learning failures must never interfere with the charge owner.
+            _LOGGER.exception("Unable to record Geely charging-rate session")
+
+    async def async_reset_learning(self):
+        started = self._owner()
+        self._learner = RateLearner(blocked_id=started.isoformat() if started else None)
+        await self._store.async_save(self._learner.to_storage())
+        self.async_write_ha_state()
 
     def _result(self):
         now = dt_util.now()
@@ -152,10 +232,7 @@ class GeelySimulationSensor(GeelyObservedBase):
                 soc = float(battery.state)
             except (TypeError, ValueError):
                 soc = None
-        rate = self._learner.learned_rate
-        if rate is None:
-            rate = effective_fallback_kw(self._rated_kw) * 100 / DEFAULT_USABLE_CAPACITY_KWH
-        effective_kw = rate * DEFAULT_USABLE_CAPACITY_KWH / 100
+        effective_kw = self.effective_kw
         plug_state = self.hass.states.get(self._plug) if self._plug else None
         plugged = (
             True if plug_state and plug_state.state == "on"
@@ -192,12 +269,17 @@ class GeelySimulationSensor(GeelyObservedBase):
             "target_percent": plan.target if plan else None,
             "ready_time": plan.ready_by.strftime("%H:%M") if plan else None,
             "charger_rated_kw": self._rated_kw,
-            "learning_data_generation": "geely_v2",
+            "learning_data_generation": "geely_sessions_v3",
+            "learning_method": "completed_session_time_weighted",
+            "learning_sessions_required": 3,
+            "learning_session_active": self._learner.active,
+            "learning_last_rejection": self._learner.last_rejection,
+            "learning_session_history": list(self._learner.samples),
             "learning_power_source": self._power if self._power else "Geely switch only",
             "charge_rate_source": "learned" if self._learner.learned_rate is not None else "initial_estimate",
             "learned_percentage_points_per_hour": self._learner.learned_rate,
             "learning_sample_count": len(self._learner.samples),
-            "assumed_effective_kw": (self._learner.learned_rate * DEFAULT_USABLE_CAPACITY_KWH / 100) if self._learner.learned_rate is not None else effective_fallback_kw(self._rated_kw),
+            "assumed_effective_kw": self.effective_kw,
             "assumed_usable_capacity_kwh": DEFAULT_USABLE_CAPACITY_KWH,
             "estimated_minutes": result.remaining_minutes if result else None,
             "estimated_start": result.start_at.isoformat() if result and result.start_at else None,
@@ -213,29 +295,14 @@ class GeelySimulationSensor(GeelyObservedBase):
         """Recompute at least once each minute as the deadline approaches."""
         await super().async_added_to_hass()
         self._learner = RateLearner.from_storage(await self._store.async_load())
+        self._loaded_at = dt_util.now()
+        runtime = self.entry.runtime_data
+        runtime.rate_learning_sensor = self
 
         @callback
         def record_change(event) -> None:
-            """Record live source changes, not periodic ticks."""
-            charging_state = self.hass.states.get(self._switch)
-            charge_active = bool(charging_state and charging_state.state == "on")
-            if self._power:
-                power_state = self.hass.states.get(self._power)
-                try:
-                    charge_active = (charge_active and power_state is not None
-                                     and float(power_state.state) >= 1.0)
-                except (ValueError, TypeError):
-                    charge_active = False
-            battery_state = self.hass.states.get(self._battery)
-            try:
-                soc = float(battery_state.state) if battery_state is not None else None
-            except (ValueError, TypeError):
-                soc = None
-            new_sample = self._learner.observe(
-                soc=soc, charging=charge_active, at=dt_util.now()
-            )
-            if new_sample:
-                self._store.async_delay_save(self._learner.to_storage, 5)
+            """Use Geely source events, never charger or periodic samples."""
+            self._observe_session()
             self.async_write_ha_state()
 
         self.async_on_remove(
@@ -248,11 +315,20 @@ class GeelySimulationSensor(GeelyObservedBase):
 
         @callback
         def minute_tick(now) -> None:
+            # Invalidate a session on public/emergency mode changes even
+            # when no vehicle source reports a state change.
+            if self._learner.active and not self._eligible(self._owner()):
+                self._learner.cancel("Session no longer eligible")
             self.async_write_ha_state()
 
         self.async_on_remove(
             async_track_time_interval(self.hass, minute_tick, timedelta(minutes=1))
         )
+
+    async def async_will_remove_from_hass(self):
+        if getattr(self.entry.runtime_data, "rate_learning_sensor", None) is self:
+            self.entry.runtime_data.rate_learning_sensor = None
+        await super().async_will_remove_from_hass()
 
 
 class ClimateNextSessionSensor(SensorEntity):
