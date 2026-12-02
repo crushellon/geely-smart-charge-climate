@@ -168,24 +168,34 @@ def _optional_geely_climate(hass, entry) -> str | None:
     return entity if record is not None and record.disabled_by is None else None
 
 
-def _optional_wall_connector_sensors(hass) -> dict[str, str]:
-    """Show connected Tesla wall connector measurements only if present.
-
-    Optional: this integration does not require any smart wallbox.
-    """
+def _optional_wall_connector_sensors(hass, entry) -> dict[str, str]:
+    """Use corrected output power; keep native Tesla energy counters intact."""
     registry = er.async_get(hass)
-    candidates = {
-        "power": "sensor.tesla_wall_connector_total_power",
-        "connected": "binary_sensor.tesla_wall_connector_vehicle_connected",
-        "session_energy": "sensor.tesla_wall_connector_session_energy",
-        "energy": "sensor.tesla_wall_connector_energy",
-        "status": "sensor.tesla_wall_connector_status",
-    }
+    runtime = entry.runtime_data
+    raw = runtime.wallbox_power
+    source = registry.async_get(raw)
     out = {}
-    for field, entity_id in candidates.items():
-        ent = registry.async_get(entity_id)
-        if ent is not None and ent.disabled_by is None:
-            out[field] = entity_id
+    if (source is not None and source.disabled_by is None) or hass.states.get(raw) is not None:
+        corrected = registry.async_get_entity_id(
+            "sensor", DOMAIN, f"{entry.entry_id}_wallbox_charging_power"
+        )
+        if corrected:
+            out["power"] = corrected
+    # Only display Tesla-specific counters from the matching raw power
+    # source. A generic selected charger must not inherit another EVSE's data.
+    if runtime.wallbox_contactor:
+        stem = raw[len("sensor."):-len("_total_power")]
+        candidates = {
+            "connected": f"binary_sensor.{stem}_vehicle_connected",
+            "contactor": runtime.wallbox_contactor,
+            "session_energy": f"sensor.{stem}_session_energy",
+            "energy": f"sensor.{stem}_energy",
+            "status": f"sensor.{stem}_status",
+        }
+        for field, entity_id in candidates.items():
+            ent = registry.async_get(entity_id)
+            if ent is not None and ent.disabled_by is None:
+                out[field] = entity_id
     return out
 
 
@@ -227,7 +237,7 @@ async def async_ensure_dashboard(hass, entry) -> None:
                         or discover_charging_power_entity(hass, entry.data[CONF_BATTERY_ENTITY])),
         charging_switch=entry.data.get(CONF_CHARGING_SWITCH),
         extra_sensors=_optional_vehicle_sensors(hass, entry),
-        charger_sensors=_optional_wall_connector_sensors(hass),
+        charger_sensors=_optional_wall_connector_sensors(hass, entry),
         climate_entity=_optional_geely_climate(hass, entry),
     )
     # Dashboard metadata registration persists across Home Assistant restarts.
@@ -336,7 +346,7 @@ async def _maybe_upgrade_existing_dashboard(hass, entry, stored_dashboard) -> No
                         or discover_charging_power_entity(hass, entry.data[CONF_BATTERY_ENTITY])),
         charging_switch=entry.data.get(CONF_CHARGING_SWITCH),
         extra_sensors=_optional_vehicle_sensors(hass, entry),
-        charger_sensors=_optional_wall_connector_sensors(hass),
+        charger_sensors=_optional_wall_connector_sensors(hass, entry),
         climate_entity=_optional_geely_climate(hass, entry),
     )
     await stored_dashboard.async_save(new_config)
@@ -434,7 +444,7 @@ async def _refresh_generated_dashboard(hass, entry, stored_dashboard) -> None:
                         or discover_charging_power_entity(hass, entry.data[CONF_BATTERY_ENTITY])),
         charging_switch=entry.data.get(CONF_CHARGING_SWITCH),
         extra_sensors=_optional_vehicle_sensors(hass, entry),
-        charger_sensors=_optional_wall_connector_sensors(hass),
+        charger_sensors=_optional_wall_connector_sensors(hass, entry),
         climate_entity=_optional_geely_climate(hass, entry),
     )
     try:

@@ -194,7 +194,9 @@ class FakeStates:
             return None
         return SimpleNamespace(
             state=old.state,
-            last_reported=datetime.now(timezone.utc) + timedelta(seconds=1),
+            attributes=getattr(old, "attributes", {}),
+            last_reported=getattr(old, "last_reported",
+                                  datetime.now(timezone.utc) + timedelta(seconds=1)),
         )
 
 
@@ -378,6 +380,59 @@ class LiveControllerTests(unittest.IsolatedAsyncioTestCase):
         state.last_reported = datetime.now(timezone.utc)
         self.controller.entry.options["charger_exclusive_confirmed"] = False
         self.assertFalse(self.controller.assisted_charging())
+
+    async def test_tesla_idle_power_is_corrected_by_open_contactor(self):
+        power = "sensor.tesla_wall_connector_total_power"
+        contactor = "binary_sensor.tesla_wall_connector_contactor_closed"
+        self.states.data[power] = SimpleNamespace(
+            state="0.1198", attributes={"unit_of_measurement": "kW"},
+            last_reported=datetime.now(timezone.utc),
+        )
+        self.states.data[contactor] = SimpleNamespace(
+            state="off", last_reported=datetime.now(timezone.utc),
+        )
+        self.assertAlmostEqual(self.controller._raw_wallbox_kw(), 0.1198)
+        self.assertEqual(self.controller.wallbox_reading(), (0.0, "contactor_open"))
+        self.controller.entry.options.update({
+            "charger_power_entity": power,
+            "charger_assist_enabled": True,
+            "charger_exclusive_confirmed": True,
+        })
+        self.assertFalse(self.controller.assisted_charging())
+        self.states.data[power].state = "6.9"
+        self.assertFalse(self.controller.assisted_charging())
+        self.states.data[contactor].state = "on"
+        self.assertEqual(self.controller.wallbox_reading(), (6.9, "contactor_closed"))
+        self.assertTrue(self.controller.assisted_charging())
+        self.states.data[contactor].state = "unavailable"
+        self.assertEqual(self.controller.wallbox_reading(),
+                         (6.9, "contactor_unconfirmed_raw_fallback"))
+        self.assertTrue(self.controller.assisted_charging())
+        self.states.data[contactor].state = "off"
+        self.states.data[contactor].last_reported -= timedelta(minutes=3)
+        self.assertEqual(self.controller.wallbox_reading(),
+                         (6.9, "stale_open_contactor_raw_fallback"))
+        self.assertTrue(self.controller.assisted_charging())
+
+    async def test_tesla_missing_contactor_and_generic_source_fallback(self):
+        raw = "sensor.tesla_wall_connector_total_power"
+        self.states.data[raw] = SimpleNamespace(
+            state="119.8", attributes={"unit_of_measurement": "W"}
+        )
+        self.assertAlmostEqual(self.controller._wallbox_kw(), 0.1198)
+        self.assertEqual(self.controller.wallbox_reading()[1],
+                         "contactor_unconfirmed_raw_fallback")
+        self.controller.entry.options["charger_power_entity"] = "sensor.other_charger"
+        self.states.data["sensor.other_charger"] = SimpleNamespace(
+            state="6900", attributes={"unit_of_measurement": "W"}
+        )
+        self.states.data["binary_sensor.tesla_wall_connector_contactor_closed"] = SimpleNamespace(
+            state="off"
+        )
+        self.assertIsNone(self.controller.wallbox_contactor)
+        self.assertEqual(self.controller.wallbox_reading(), (6.9, "raw_power_no_contactor"))
+        self.states.data["sensor.other_charger"].state = "unavailable"
+        self.assertIsNone(self.controller._wallbox_kw())
 
     async def test_wallbox_power_does_not_affect_manual_stop_confirmation(self):
         self.states.data["sensor.tesla_wall_connector_total_power"] = SimpleNamespace(

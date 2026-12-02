@@ -2,9 +2,31 @@
 
 An early **experimental integration** for Home Assistant, designed for the **Geely EX5** using community Geely Connect telemetry. Other Geely models have not been verified.
 
-**Current build (v0.3.25 — explicit manual charge priority and bounded pending requests; vehicle validation ongoing):** Automatic charging is a persistent user setting, no developer Off/Monitor/Active or arm-test controls are exposed. The controller restores scheduled-charge ownership and completion history after Home Assistant restart rather than issuing a blind START. A manual charge temporarily pauses the automatic controller and restores the previously enabled preference after its confirmed end; releasing Emergency Stop restores that preference only if it was enabled. Charging-linked Cool/Warm runs whenever the specific EV Control departure day's comfort is enabled alongside its charging schedule. The separate Independent climate schedules enabled switch controls only the seven appointments on Climate Scheduler. Both functions retain manual climate priority and saved session ownership. **This is still a pre-release: verify restart recovery and climate on your own vehicle before relying on unattended operation.** Disable old charging and automatic climate controllers before testing. See [the v0.3.11 integration test plan](docs/persistent-auto-live-climate-test.md).
+**Current build (v0.3.26 — optional Tesla contactor-validated wallbox power; vehicle validation ongoing):** Automatic charging is a persistent user setting, no developer Off/Monitor/Active or arm-test controls are exposed. The controller restores scheduled-charge ownership and completion history after Home Assistant restart rather than issuing a blind START. A manual charge temporarily pauses the automatic controller and restores the previously enabled preference after its confirmed end; releasing Emergency Stop restores that preference only if it was enabled. Charging-linked Cool/Warm runs whenever the specific EV Control departure day's comfort is enabled alongside its charging schedule. The separate Independent climate schedules enabled switch controls only the seven appointments on Climate Scheduler. Both functions retain manual climate priority and saved session ownership. **This is still a pre-release: verify restart recovery and climate on your own vehicle before relying on unattended operation.** Disable old charging and automatic climate controllers before testing. See [the v0.3.11 integration test plan](docs/persistent-auto-live-climate-test.md).
 
 **Public charging responsibility:** Turn **Public charging mode ON before connecting to any public charger**, and turn it OFF when returning to normal automatic charging. The integration does not detect home location or public charging automatically. When ON, automatic charging starts, unexpected-charge stops and manual charging commands from this integration are suppressed. The native switch persists across Home Assistant restarts. Existing `input_boolean.ev_public_charging_mode` installations are still honoured as an additional interlock, so both must be OFF to resume normal charging. The optional Tesla Wall Connector is never required for core control.
+
+## Optional wallbox power correction (v0.3.26)
+
+Tesla Gen 3 can report a small nonzero raw power while the output contactor
+is open. For a native Tesla power entity matching the standard
+`sensor.tesla_wall_connector*_total_power` naming, the corresponding
+`binary_sensor.*_contactor_closed` validates delivered vehicle power:
+open = 0 kW; closed = raw power; unknown/missing = raw power marked unvalidated.
+A stale open report cannot suppress a conflicting >=1 kW reading. The
+corrected **Wallbox charging power** sensor (kW, measurement class) feeds
+the generated dashboard and power history, vehicle status attributes, and
+the existing optional dedicated-charger assistance threshold (1 kW).
+Generic power sources still work without a contactor; no mandatory Tesla
+dependency is introduced. For Tesla, select the native total-power entity,
+not an arbitrary template sensor. Original Tesla power/energy entities
+remain unchanged; the native lifetime/session energy counters are not
+recalculated. No new wallbox energy integration is performed. Use corrected
+power for any future vehicle-energy calculation rather than raw idle power.
+Actual EVSE standby mains consumption is not measured by this correction.
+Geely-only session-rate learning, commands, schedules and safety interlocks
+are unchanged. Custom dashboards and external helpers may need to select the
+new sensor manually; old recorded history is not rewritten.
 
 ## Explicit manual charging priority (v0.3.25)
 
