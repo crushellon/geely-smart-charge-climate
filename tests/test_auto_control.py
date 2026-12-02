@@ -111,6 +111,22 @@ class AutoControllerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.auto = Auto(self.manual)
 
+    async def test_pending_manual_request_prevents_automatic_start(self):
+        self.manual.pending_manual_target = 80
+        await self.auto.async_set_mode("Active")
+        self.assertEqual(self.services.calls, [])
+        self.assertFalse(self.auto.owned)
+
+    async def test_pending_manual_request_prevents_unexpected_charge_stop(self):
+        self.manual.pending_manual_target = 80
+        self.entry.options["weekly_schedule"] = {}
+        self.values["switch.car"] = "on"
+        self.values["sensor.power"] = "6.5"
+        await self.auto.async_set_mode("Active")
+        self.auto.unexpected_since = env["dt_util"].utcnow() - timedelta(minutes=1)
+        await self.auto.async_tick()
+        self.assertEqual(self.services.calls, [])
+
     async def test_mode_change_does_not_duplicate_pending_target_stop(self):
         await self.auto.async_set_mode("Active")
         self.values["sensor.battery"] = "80"

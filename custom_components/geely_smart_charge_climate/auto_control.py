@@ -672,6 +672,15 @@ class AutomaticChargeController:
                     self._update("BLOCKED", "Public charging mode; commands suppressed")
                 return
 
+            # A pending explicit manual request suppresses ordinary schedule
+            # starts and unexpected-charge enforcement. A previously sent
+            # STOP, an existing owner, or emergency handling remains intact.
+            if (getattr(self.manual, "pending_manual_target", None) is not None
+                    and not self.owned and self.stop_requested_at is None
+                    and not self._emergency() and self._legacy_clear()):
+                self._update("WAITING", "Explicit manual charging request has priority")
+                return
+
             # Keep watching recent integration-owned stops even when Off:
             # a delayed Geely start can arrive AFTER initial OFF feedback.
             if self.stop_watch_until is not None:

@@ -78,6 +78,10 @@ class DummyAutomatic:
     def _update(self, status, message):
         return None
 
+    def _release(self, status, message):
+        self.owned = False
+        self.stop_requested_at = None
+
     async def async_tick(self):
         return None
 
@@ -301,7 +305,9 @@ class LiveControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.controller.status, "EXTERNAL")
         self.assertEqual(self.services.calls, [])
         await self.controller.async_start_manual(80)
-        self.assertEqual(self.controller.status, "BLOCKED")
+        self.assertEqual(self.controller.status, "RUNNING")
+        self.assertTrue(self.controller.owned)
+        self.assertFalse(self.controller.unmanaged_charge)
         self.assertEqual(self.services.calls, [])
 
     async def test_active_automatic_charge_during_startup_is_not_external(self):
@@ -446,12 +452,78 @@ class LiveControllerTests(unittest.IsolatedAsyncioTestCase):
         await self.controller.async_reconcile_automatic()
         self.assertEqual(self.controller.auto.mode, "Active")
 
-    async def test_manual_start_waits_for_pending_automatic_stop_confirmation(self):
+    async def test_manual_start_queues_behind_pending_automatic_stop_confirmation(self):
         self.controller.auto.stop_requested_at = datetime.now(timezone.utc)
         await self.controller.async_start_manual(80)
         self.assertFalse(self.controller.owned)
         self.assertEqual(self.services.calls, [])
-        self.assertEqual(self.controller.status, "BLOCKED")
+        self.assertEqual(self.controller.status, "WAITING_FOR_STOP")
+        self.assertEqual(self.controller.pending_manual_target, 80)
+        self.controller.auto.stop_requested_at = None
+        await self.controller.async_tick()
+        self.assertTrue(self.controller.owned)
+        self.assertEqual(self.controller.active_target, 80)
+        self.assertEqual([c[1] for c in self.services.calls], ["turn_on"])
+
+    async def test_manual_adopts_active_automatic_charge_without_duplicate_command(self):
+        self.controller.auto.owned = True
+        self.controller.auto.mode = "Active"
+        self.states.data["switch.car"].state = "on"
+        self.states.data["sensor.power"].state = "6.5"
+        await self.controller.async_start_manual(100)
+        self.assertTrue(self.controller.owned)
+        self.assertFalse(self.controller.auto.owned)
+        self.assertEqual(self.controller.auto.mode, "Off")
+        self.assertEqual(self.controller.active_target, 100)
+        self.assertEqual(self.services.calls, [])
+
+    async def test_manual_waits_for_delayed_plug_report(self):
+        self.states.data["binary_sensor.plug"].state = "off"
+        await self.controller.async_start_manual(80)
+        self.assertEqual(self.controller.pending_manual_target, 80)
+        self.assertEqual(self.services.calls, [])
+        self.states.data["binary_sensor.plug"].state = "on"
+        await self.controller.async_tick()
+        self.assertTrue(self.controller.owned)
+        self.assertEqual([c[1] for c in self.services.calls], ["turn_on"])
+
+    async def test_expired_manual_request_cannot_start_later(self):
+        self.controller.auto.stop_requested_at = datetime.now(timezone.utc)
+        await self.controller.async_start_manual(80)
+        self.controller.pending_manual_until -= timedelta(minutes=11)
+        self.controller.auto.stop_requested_at = None
+        await self.controller.async_tick()
+        self.assertIsNone(self.controller.pending_manual_target)
+        self.assertFalse(self.controller.owned)
+        self.assertEqual(self.services.calls, [])
+
+    async def test_queued_manual_request_cancelled_by_emergency(self):
+        self.controller.auto.stop_requested_at = datetime.now(timezone.utc)
+        await self.controller.async_start_manual(80)
+        await self.controller.async_emergency_stop()
+        self.assertIsNone(self.controller.pending_manual_target)
+        self.controller.auto.stop_requested_at = None
+        await self.controller.async_tick()
+        self.assertFalse(self.controller.owned)
+        self.assertNotIn("turn_on", [c[1] for c in self.services.calls])
+
+    async def test_manual_request_cannot_bypass_public_or_emergency(self):
+        self.controller.entry.options["public_charging_mode"] = True
+        await self.controller.async_start_manual(80)
+        self.assertIsNone(self.controller.pending_manual_target)
+        self.assertFalse(self.controller.owned)
+        self.controller.entry.options["public_charging_mode"] = False
+        self.controller.entry.options["emergency_stop"] = True
+        await self.controller.async_start_manual(80)
+        self.assertIsNone(self.controller.pending_manual_target)
+        self.assertEqual(self.services.calls, [])
+
+    async def test_manual_target_can_change_while_charging(self):
+        await self.controller.async_start_manual(80)
+        await self.controller.async_start_manual(100)
+        self.assertTrue(self.controller.owned)
+        self.assertEqual(self.controller.active_target, 100)
+        self.assertEqual([c[1] for c in self.services.calls], ["turn_on"])
 
     async def test_manual_start_pauses_auto_until_resume(self):
         self.controller.auto.mode = "Active"
