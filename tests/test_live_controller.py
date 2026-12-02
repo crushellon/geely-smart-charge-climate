@@ -194,7 +194,9 @@ class FakeStates:
             return None
         return SimpleNamespace(
             state=old.state,
-            last_reported=datetime.now(timezone.utc) + timedelta(seconds=1),
+            attributes=getattr(old, "attributes", {}),
+            last_reported=getattr(old, "last_reported",
+                                  datetime.now(timezone.utc) + timedelta(seconds=1)),
         )
 
 
