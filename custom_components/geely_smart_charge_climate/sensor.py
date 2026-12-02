@@ -571,6 +571,8 @@ class ManualChargingStatusSensor(GeelyObservedBase):
             return {"RUNNING": "CHARGING", "DISARMED": "IDLE"}.get(
                 runtime.status, runtime.status
             )
+        if runtime.pending_manual_target is not None:
+            return runtime.status
         if runtime.auto.stop_requested_at is not None:
             return "STOP_REQUESTED"
         if runtime.auto.owned:
@@ -591,6 +593,11 @@ class ManualChargingStatusSensor(GeelyObservedBase):
             "message": runtime.message,
             "target": runtime.target,
             "active_target": runtime.active_target,
+            "pending_manual_target": runtime.pending_manual_target,
+            "pending_manual_until": (
+                runtime.pending_manual_until.isoformat()
+                if runtime.pending_manual_until else None
+            ),
             "owns_manual_session": runtime.owned,
             "stop_pending": runtime.stop_requested_at is not None,
             "automatic_charging_paused_during_manual": runtime.auto.mode == "Off",

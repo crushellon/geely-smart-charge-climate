@@ -63,6 +63,11 @@ class LiveChargeController:
         # existing charge is unauthorised before restart telemetry settles.
         self._startup_observation_until = None
         self.active_target = None
+        # A one-shot explicit request may wait for fresh plug/STOP feedback.
+        # Never restore this transient intent after an HA restart.
+        self.pending_manual_target = None
+        self.pending_manual_until = None
+        self.pending_manual_seen_plug = False
         self.session_start_soc = None
         self.started_at = None
         self._manual_recovery_started = None
@@ -273,6 +278,13 @@ class LiveChargeController:
         # is essential when Automatic is enabled after observing a charge.
         self._observe_unmanaged()
         wanted = self.entry.options.get("automatic_charging_enabled", False) is True
+        if (self.pending_manual_target is not None and not self.public_mode()
+                and not self.entry.options.get("emergency_stop", False)
+                and all(v in (None, "off") for v in self._guards().values())):
+            # Do not disable an existing automatic owner just to reconcile
+            # intent while the explicit takeover is awaiting vehicle feedback.
+            # auto.async_tick still handles pending STOP and safety checks.
+            return
         blocked = (self.owned or self.stop_requested_at is not None
                    # A normal automatic STOP must not switch Active to Off.
                    # But an already disabled controller (e.g. emergency
@@ -354,6 +366,10 @@ class LiveChargeController:
 
         async def options_changed(_hass, _entry):
             self.push.check_control_changes()
+            if self.pending_manual_target is not None and self._manual_request_guard():
+                self._clear_manual_request()
+                self.status = "BLOCKED"
+                self.message = "Pending manual request cancelled by safety interlock"
             await self.async_reconcile_automatic()
             await self.scheduled_climate.async_tick()
             self._notify()
@@ -392,6 +408,7 @@ class LiveChargeController:
 
     async def async_emergency_stop(self):
         """Explicit user STOP, even if no controller owns the session."""
+        self._clear_manual_request()
         self.hass.config_entries.async_update_entry(
             self.entry,
             options={**self.entry.options, "emergency_stop": True},
@@ -425,47 +442,158 @@ class LiveChargeController:
         await self.async_reconcile_automatic()
         self._notify()
 
-    async def async_start_manual(self, target=None):
-        """Normal user button: one explicit manual charge, no test arming UI.
+    def _clear_manual_request(self):
+        self.pending_manual_target = None
+        self.pending_manual_until = None
+        self.pending_manual_seen_plug = False
 
-        An already-owned schedule cannot be interrupted and replaced with
-        an immediate ON; the user must first stop it and wait for confirmation.
-        Manual start disables automatic mode until Resume schedule is pressed.
+    def _manual_request_guard(self):
+        if self.entry.options.get("emergency_stop", False) is True:
+            return "Emergency stop is latched; release it before charging"
+        if self.public_mode():
+            return "Public charging mode is enabled"
+        for entity, state in self._guards().items():
+            if state not in (None, "off"):
+                return f"Safety interlock not clear: {entity} ({state})"
+        return None
+
+    def _manual_request_failed(self, message):
+        self._clear_manual_request()
+        self.status = "BLOCKED"
+        self.message = message
+        self._notify()
+        self.push.emit(
+            fresh_event_id("manual-start-blocked"),
+            "Geely manual charge not started", message,
+        )
+        if hasattr(self.hass, "async_create_task"):
+            self.hass.async_create_task(self.async_reconcile_automatic())
+
+    async def async_start_manual(self, target=None):
+        """Explicit manual intent supersedes automatic timing and ownership.
+
+        Never send ON over an outstanding OFF. Queue a bounded one-shot
+        request until the normal stop verification and Geely preflight pass.
+        Adopt a positively observed existing home charge without another ON.
         """
-        if self.auto.owned or self.auto.stop_requested_at is not None:
-            self.status = "BLOCKED"
-            self.message = "Stop the active schedule and verify OFF before manual charging"
-            self._notify()
-            self.push.emit(
-                fresh_event_id("manual-start-blocked-owned-auto"),
-                "Geely manual charge blocked", self.message,
-            )
+        chosen = self.target if target is None else target
+        if isinstance(chosen, bool) or int(chosen) != chosen or not 50 <= chosen <= 100:
+            raise ValueError("Manual charging target must be 50–100%")
+        async with self._lock:
+            guard = self._manual_request_guard()
+            if guard:
+                self._manual_request_failed(guard)
+                return
+            self.pending_manual_target = int(chosen)
+            self.pending_manual_until = dt_util.utcnow() + timedelta(minutes=10)
+            self.pending_manual_seen_plug = self._raw(self.plug) == "on"
+            await self._process_manual_request_locked()
+
+    async def _process_manual_request_locked(self):
+        if self.pending_manual_target is None:
             return
-        if self.unmanaged_charge or self._vehicle_indicates_charging():
-            self.status = "BLOCKED"
-            self.message = (
-                "Vehicle is already charging; Stop manual or stop in Geely "
-                "before starting a new charge"
-            )
-            self._notify()
-            self.push.emit(
-                fresh_event_id("manual-start-blocked-observed"),
-                "Geely manual charge blocked", self.message,
-            )
+        target = self.pending_manual_target
+        guard = self._manual_request_guard()
+        if guard:
+            self._manual_request_failed(guard)
             return
-        if self.auto.mode != "Off":
-            await self.auto.async_set_mode("Off")
-        if target is not None:
-            await self.async_set_target(target)
-        await self.async_start()
-        if not self.owned:
-            self.push.emit(
-                fresh_event_id("manual-start-blocked"),
-                "Geely manual charge not started",
-                f"{self.message}. No charging START confirmed.",
-            )
-            await self.async_reconcile_automatic()
-            self._notify()
+        if dt_util.utcnow() >= self.pending_manual_until:
+            self._manual_request_failed("Manual charge request expired waiting for Geely feedback")
+            return
+        plug = self._raw(self.plug)
+        if self.pending_manual_seen_plug and plug == "off":
+            self._manual_request_failed("Vehicle unplugged while manual charge was pending")
+            return
+        if plug == "on":
+            self.pending_manual_seen_plug = True
+
+        async with self.auto._lock:
+            # Recheck after awaiting the automatic lock. Emergency, public
+            # mode or a newer cancellation may have invalidated the request.
+            if self.pending_manual_target != target:
+                return
+            if dt_util.utcnow() >= self.pending_manual_until:
+                self._manual_request_failed("Manual charge request expired waiting for Geely feedback")
+                return
+            if self.pending_manual_seen_plug and self._raw(self.plug) == "off":
+                self._manual_request_failed("Vehicle unplugged while manual charge was pending")
+                return
+            guard = self._manual_request_guard()
+            if guard:
+                self._manual_request_failed(guard)
+                return
+            if self.stop_requested_at is not None or self.auto.stop_requested_at is not None:
+                self.status = "WAITING_FOR_STOP"
+                self.message = f"Manual {target}% queued; waiting for previous STOP to finish"
+                self._notify()
+                return
+            if self._raw(self.plug) != "on":
+                self.status = "WAITING_FOR_VEHICLE"
+                self.message = f"Manual {target}% queued; waiting for Geely plug confirmation"
+                self._notify()
+                return
+            try:
+                soc = float(self._raw(self.battery))
+            except (TypeError, ValueError):
+                soc = None
+            switch = self._raw(self.charging_switch)
+            power = None
+            if self.charging_power:
+                try:
+                    power = float(self._raw(self.charging_power))
+                    if not isfinite(power) or power < 0:
+                        power = None
+                except (TypeError, ValueError):
+                    pass
+            flowing = switch == "on" and (not self.charging_power
+                                           or power is not None and power > 0.25)
+            stopped = switch == "off" and (not self.charging_power
+                                            or power is not None and power <= 0.25)
+            # If an exclusive wallbox is reporting positive power while
+            # Geely still says OFF, wait; do not blindly issue another ON.
+            if stopped and self.assisted_charging():
+                stopped = False
+            if (soc is None or not isfinite(soc) or not 0 <= soc <= 100
+                    or not (flowing or stopped)):
+                self.status = "WAITING_FOR_VEHICLE"
+                self.message = f"Manual {target}% queued; waiting for consistent Geely charging data"
+                self._notify()
+                return
+            if soc >= target and not flowing:
+                self._manual_request_failed("Battery already at or above target")
+                return
+            # No safety/verification path is bypassed. All locks remain held
+            # until ownership and the persistent session record are installed.
+            if self.owned:
+                if not flowing:
+                    self.status = "WAITING_FOR_VEHICLE"
+                    self.message = "Waiting for previous manual charging state"
+                    self._notify()
+                    return
+                self.target = self.active_target = target
+                self._clear_manual_request()
+                self._save_options(manual_charge_target=target)
+                self._remember_manual_session(True)
+                self.status = "RUNNING"
+                self.message = f"Manual charging target changed to {target}%"
+                self._notify()
+                if target < 100 and soc >= target:
+                    await self._stop_locked("Manual target already reached")
+                return
+            self.auto._supersede_for_manual()
+            self.auto.mode = "Off"
+            self.auto.stop_watch_until = None
+            self.auto.unexpected_since = None
+            self.auto._update("OFF", "Automatic charging paused for manual override")
+            self.stop_watch_until = None
+            self.owned = True
+            self.unmanaged_charge = False
+            self.target = target
+            self._clear_manual_request()
+            self._save_options(manual_charge_target=target)
+            await self._begin_manual_locked(adopt=flowing)
+            if flowing and target < 100 and soc >= target:
+                await self._stop_locked("Manual target already reached")
 
     async def async_manual_climate(self, action):
         if (action != "off" and (
@@ -527,6 +655,7 @@ class LiveChargeController:
 
     async def async_resume_schedule(self):
         """Deliberate return from manual charging to automatic scheduling."""
+        self._clear_manual_request()
         if self.owned or self.stop_requested_at is not None:
             self.message = "Stop manual charging and wait for verification first"
             self._notify()
@@ -581,40 +710,49 @@ class LiveChargeController:
                 self.auto.unexpected_since = None
                 self.owned = True
                 self.unmanaged_charge = False
-            self.stop_watch_until = None
-            self.active_target = self.target
-            self.session_start_soc = self._raw(self.battery)
-            self.started_at = dt_util.utcnow()
-            self._remember_manual_session(True)
-            # This authorised manual charge supersedes any stale automatic
-            # ownership record left by an interrupted reload.
-            self._save_options(automatic_session={"active": False})
-            self.observed_active = False
-            self.stop_requested_at = None
-            self.stop_attempts = 0
-            self.off_observations = 0
-            self.status = "STARTING"
-            self.message = f"Sending Geely charging start for target {self.active_target}%"
-            self._notify()
-            try:
-                await self.hass.services.async_call(
-                    "switch", "turn_on",
-                    {"entity_id": self.charging_switch},
-                    blocking=True,
-                )
-            except Exception as exc:
-                _LOGGER.exception("Geely manual charge start failed")
-                # The request may have reached the vehicle before HA errored.
-                await self._stop_locked("Start failed; attempted safe stop")
-                self.status = "ERROR"
-                self.message = f"Start service error: {type(exc).__name__}"
-                self._notify()
-                return
+            await self._begin_manual_locked()
+
+    async def _begin_manual_locked(self, adopt=False):
+        """Start or adopt an already-authorised manual owner under lock."""
+        self.stop_watch_until = None
+        self.active_target = self.target
+        self.session_start_soc = self._raw(self.battery)
+        self.started_at = dt_util.utcnow()
+        self._remember_manual_session(True)
+        # This authorised manual charge supersedes any stale automatic
+        # ownership record left by an interrupted reload.
+        self._save_options(automatic_session={"active": False})
+        self.observed_active = adopt
+        self.stop_requested_at = None
+        self.stop_attempts = 0
+        self.off_observations = 0
+        self.status = "STARTING"
+        self.message = f"Sending Geely charging start for target {self.active_target}%"
+        self._notify()
+        if adopt:
             self.status = "RUNNING"
-            self.message = (f"Manual charge active, {self.active_target}% target"
-                            if self.active_target < 100
-                            else "Manual full charge: Geely controls termination")
+            self.message = f"Existing home charge taken over; manual {self.active_target}% target"
             self._notify()
+            return
+        try:
+            await self.hass.services.async_call(
+                "switch", "turn_on",
+                {"entity_id": self.charging_switch},
+                blocking=True,
+            )
+        except Exception as exc:
+            _LOGGER.exception("Geely manual charge start failed")
+            # The request may have reached the vehicle before HA errored.
+            await self._stop_locked("Start failed; attempted safe stop")
+            self.status = "ERROR"
+            self.message = f"Start service error: {type(exc).__name__}"
+            self._notify()
+            return
+        self.status = "RUNNING"
+        self.message = (f"Manual charge active, {self.active_target}% target"
+                        if self.active_target < 100
+                        else "Manual full charge: Geely controls termination")
+        self._notify()
 
     async def _stop_locked(self, reason):
         """Request stop and retain session ownership until confirmed.
@@ -688,7 +826,12 @@ class LiveChargeController:
         self._remember_manual_session(False)
         self._notify()
         if hasattr(self.hass, "async_create_task"):
-            self.hass.async_create_task(self.async_reconcile_automatic())
+            # A new explicit request queued behind the manual STOP must
+            # receive ownership before ordinary schedule reconciliation.
+            self.hass.async_create_task(
+                self.async_tick() if self.pending_manual_target is not None
+                else self.async_reconcile_automatic()
+            )
 
     def _power_active(self):
         if not self.charging_power:
@@ -727,6 +870,7 @@ class LiveChargeController:
         The user's request to Stop manual is a real vehicle command, not a
         requirement that the current process previously issued START.
         """
+        self._clear_manual_request()
         if self.owned:
             async with self._lock:
                 await self._stop_locked("User requested manual stop")
@@ -773,6 +917,8 @@ class LiveChargeController:
         """Observe manual ownership and verify stops; never blind-start."""
         self._observe_unmanaged()
         async with self._lock:
+            if self.pending_manual_target is not None:
+                await self._process_manual_request_locked()
             if self.public_mode():
                 self.stop_watch_until = None
             if self.stop_watch_until is not None and not self.owned:

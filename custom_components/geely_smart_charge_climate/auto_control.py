@@ -344,6 +344,25 @@ class AutomaticChargeController:
         else:
             self._update("RECOVERING", "Previous scheduled charge restored; checking Geely")
 
+    def _supersede_for_manual(self):
+        """A manual target replaces the currently open schedule, not future ones.
+
+        Called with the automatic lock held before manual ownership is set.
+        Do not re-arm the old appointment simply because the manual target
+        is lower. A deliberate Resume or a new target edit can re-arm it.
+        """
+        if self.owned:
+            self._release("TRANSFERRED", "Scheduled charge superseded by manual request")
+            return
+        plan = self._policy()
+        if (plan.ready_by is not None and plan.start_at is not None
+                and plan.start_at <= dt_util.now() < plan.ready_by
+                and plan.target is not None):
+            self.finished_deadlines[self._deadline_key(plan)] = {
+                "target": plan.target, "soc": self._soc(), "outcome": "cancelled",
+            }
+            self._persist_finished()
+
     async def async_request_resume(self):
         """Real Resume schedule action, even if already persistently enabled."""
         async with self._lock:
@@ -670,6 +689,15 @@ class AutomaticChargeController:
                     self._release("BLOCKED", "Public mode enabled; ownership released")
                 else:
                     self._update("BLOCKED", "Public charging mode; commands suppressed")
+                return
+
+            # A pending explicit manual request suppresses ordinary schedule
+            # starts and unexpected-charge enforcement. A previously sent
+            # STOP, an existing owner, or emergency handling remains intact.
+            if (getattr(self.manual, "pending_manual_target", None) is not None
+                    and not self.owned and self.stop_requested_at is None
+                    and not self._emergency() and self._legacy_clear()):
+                self._update("WAITING", "Explicit manual charging request has priority")
                 return
 
             # Keep watching recent integration-owned stops even when Off:
