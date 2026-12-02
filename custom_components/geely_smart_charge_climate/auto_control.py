@@ -344,6 +344,25 @@ class AutomaticChargeController:
         else:
             self._update("RECOVERING", "Previous scheduled charge restored; checking Geely")
 
+    def _supersede_for_manual(self):
+        """A manual target replaces the currently open schedule, not future ones.
+
+        Called with the automatic lock held before manual ownership is set.
+        Do not re-arm the old appointment simply because the manual target
+        is lower. A deliberate Resume or a new target edit can re-arm it.
+        """
+        if self.owned:
+            self._release("TRANSFERRED", "Scheduled charge superseded by manual request")
+            return
+        plan = self._policy()
+        if (plan.ready_by is not None and plan.start_at is not None
+                and plan.start_at <= dt_util.now() < plan.ready_by
+                and plan.target is not None):
+            self.finished_deadlines[self._deadline_key(plan)] = {
+                "target": plan.target, "soc": self._soc(), "outcome": "cancelled",
+            }
+            self._persist_finished()
+
     async def async_request_resume(self):
         """Real Resume schedule action, even if already persistently enabled."""
         async with self._lock:

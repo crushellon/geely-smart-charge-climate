@@ -366,6 +366,10 @@ class LiveChargeController:
 
         async def options_changed(_hass, _entry):
             self.push.check_control_changes()
+            if self.pending_manual_target is not None and self._manual_request_guard():
+                self._clear_manual_request()
+                self.status = "BLOCKED"
+                self.message = "Pending manual request cancelled by safety interlock"
             await self.async_reconcile_automatic()
             await self.scheduled_climate.async_tick()
             self._notify()
@@ -508,6 +512,12 @@ class LiveChargeController:
             # mode or a newer cancellation may have invalidated the request.
             if self.pending_manual_target != target:
                 return
+            if dt_util.utcnow() >= self.pending_manual_until:
+                self._manual_request_failed("Manual charge request expired waiting for Geely feedback")
+                return
+            if self.pending_manual_seen_plug and self._raw(self.plug) == "off":
+                self._manual_request_failed("Vehicle unplugged while manual charge was pending")
+                return
             guard = self._manual_request_guard()
             if guard:
                 self._manual_request_failed(guard)
@@ -570,8 +580,7 @@ class LiveChargeController:
                 if target < 100 and soc >= target:
                     await self._stop_locked("Manual target already reached")
                 return
-            if self.auto.owned:
-                self.auto._release("TRANSFERRED", "Scheduled charge superseded by manual request")
+            self.auto._supersede_for_manual()
             self.auto.mode = "Off"
             self.auto.stop_watch_until = None
             self.auto.unexpected_since = None

@@ -16,7 +16,9 @@ a one-shot manual request waits for it and fresh vehicle telemetry for up to
 ten minutes. No queued intent survives a restart. Emergency STOP, Public
 Charging Mode, existing safety interlocks, or an unplug after confirmed plug
 cancel or block the request. Stop manual and Resume schedule cancel it too.
-The saved automatic preference remains unchanged.
+The saved automatic preference remains unchanged. A currently open
+automatic appointment is superseded rather than restarted at its old target
+after the manual charge; future appointments are unaffected.
 
 ## Whole-session rate learning (v0.3.24)
 

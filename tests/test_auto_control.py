@@ -111,6 +111,24 @@ class AutoControllerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.auto = Auto(self.manual)
 
+    async def test_manual_override_supersedes_open_window_until_deliberate_resume(self):
+        # The next appointment is open, but an explicit manual target wins.
+        self.auto._supersede_for_manual()
+        self.assertEqual(
+            self.auto.finished_deadlines[("monday", "2026-11-23")]["outcome"],
+            "cancelled",
+        )
+        await self.auto.async_set_mode("Active", deliberate=False)
+        self.assertEqual(self.services.calls, [])
+        await self.auto.async_request_resume()
+        self.assertEqual(self.services.calls, ["turn_on"])
+
+    async def test_manual_override_leaves_future_window_untouched(self):
+        global now
+        now = datetime(2026, 11, 22, 19, tzinfo=ZoneInfo("Australia/Brisbane"))
+        self.auto._supersede_for_manual()
+        self.assertEqual(self.auto.finished_deadlines, {})
+
     async def test_pending_manual_request_prevents_automatic_start(self):
         self.manual.pending_manual_target = 80
         await self.auto.async_set_mode("Active")

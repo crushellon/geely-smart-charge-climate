@@ -82,6 +82,10 @@ class DummyAutomatic:
         self.owned = False
         self.stop_requested_at = None
 
+    def _supersede_for_manual(self):
+        if self.owned:
+            self._release("TRANSFERRED", "Scheduled charge superseded")
+
     async def async_tick(self):
         return None
 
