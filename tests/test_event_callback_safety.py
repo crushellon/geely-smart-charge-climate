@@ -27,7 +27,7 @@ class EventCallbackSafetyTests(unittest.TestCase):
     def test_sensor_state_and_timer_callbacks_run_on_event_loop(self):
         marked = self._callback_names("sensor.py")
         for name in ("changed", "record_change", "minute_tick",
-                     "refresh", "wallbox_changed"):
+                     "refresh", "wallbox_changed", "corrected_wallbox_changed"):
             with self.subTest(name=name):
                 self.assertIn(name, marked)
 

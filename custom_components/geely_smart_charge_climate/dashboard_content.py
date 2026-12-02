@@ -438,6 +438,7 @@ def dashboard_config(
             {"entity": charger_sensors[key], "name": name}
             for key, name in (
                 ("connected", "Wall Connector vehicle connected"),
+                ("contactor", "Wall Connector contactor closed"),
                 ("status", "Wall Connector status"),
                 ("session_energy", "Current session energy"),
                 ("energy", "Total delivered energy"),
@@ -460,7 +461,7 @@ def dashboard_config(
                       "needle": True}] if charging_power else []
                  ) + [
                     {"type": "gauge", "entity": charger_sensors["power"],
-                     "name": "WALL CONNECTOR", "min": 0, "max": 11,
+                     "name": "WALLBOX CHARGING", "min": 0, "max": 11,
                      "needle": True},
                  ]},
             ])

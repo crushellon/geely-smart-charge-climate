@@ -179,16 +179,22 @@ class DashboardTests(unittest.TestCase):
             charging_switch="switch.example_charging",
             charging_power="sensor.example_charging_power",
             charger_sensors={
-                "power": "sensor.tesla_wall_connector_total_power",
+                "power": "sensor.wallbox_charging_power",
                 "connected": "binary_sensor.tesla_wall_connector_vehicle_connected",
+                "contactor": "binary_sensor.tesla_wall_connector_contactor_closed",
+                "energy": "sensor.tesla_wall_connector_energy",
             },
         )
         left = rich["views"][0]["sections"][0]["cards"]
-        self.assertIn("sensor.tesla_wall_connector_total_power", left[0]["content"])
+        self.assertIn("sensor.wallbox_charging_power", left[0]["content"])
         self.assertIn("binary_sensor.tesla_wall_connector_vehicle_connected",
                       str(left[1]))
         stats = sum((s["cards"] for s in rich["views"][3]["sections"]), [])
         self.assertIn("Wall Connector", str(stats))
+        self.assertIn("sensor.wallbox_charging_power", str(stats))
+        self.assertNotIn("sensor.tesla_wall_connector_total_power", str(stats))
+        self.assertIn("sensor.tesla_wall_connector_energy", str(stats))
+        self.assertIn("binary_sensor.tesla_wall_connector_contactor_closed", str(stats))
         self.assertNotIn("average_speed", str(stats))
 
     def test_optional_sensors_can_be_absent(self):

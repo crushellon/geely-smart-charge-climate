@@ -124,7 +124,21 @@ class LiveChargeController:
         # Preserve legacy Tesla display only; never silently opt into control.
         return self._charger_setting("charger_power_entity") or "sensor.tesla_wall_connector_total_power"
 
-    def _wallbox_kw(self):
+    @property
+    def wallbox_contactor(self):
+        """Match a Tesla raw-power entity to its own contactor, not another charger.
+
+        The known native Tesla naming convention also works for installations
+        with multiple connectors named by distinct stems. Generic power
+        sources are left unchanged; never infer a contactor for a template.
+        """
+        power = self.wallbox_power
+        if power.startswith("sensor.tesla_wall_connector") and power.endswith("_total_power"):
+            stem = power[len("sensor."):-len("_total_power")]
+            return f"binary_sensor.{stem}_contactor_closed"
+        return None
+
+    def _raw_wallbox_kw(self):
         state = self._state(self.wallbox_power)
         if state is None:
             return None
@@ -138,6 +152,35 @@ class LiveChargeController:
             return value if isfinite(value) and value >= 0 else None
         except (ValueError, TypeError):
             return None
+
+    def wallbox_reading(self):
+        """Return corrected vehicle-output kW and the validation reason.
+
+        Open contactor means zero delivered vehicle power, not zero mains
+        consumption. Missing/unknown feedback falls back to raw power.
+        An old open report must not mask a new substantial power reading:
+        use raw power conservatively if the signals conflict and the
+        contactor report is not fresh enough for charger assistance.
+        """
+        raw = self._raw_wallbox_kw()
+        contactor = self._state(self.wallbox_contactor)
+        state = getattr(contactor, "state", None)
+        if state == "off":
+            stamp = (getattr(contactor, "last_reported", None)
+                     or getattr(contactor, "last_updated", None))
+            fresh = (isinstance(stamp, datetime) and stamp.tzinfo is not None
+                     and 0 <= (dt_util.utcnow() - stamp).total_seconds() <= 120)
+            if raw is not None and raw >= 1.0 and not fresh:
+                return raw, "stale_open_contactor_raw_fallback"
+            return 0.0, "contactor_open"
+        if state == "on":
+            return raw, "contactor_closed"
+        if self.wallbox_contactor:
+            return raw, "contactor_unconfirmed_raw_fallback"
+        return raw, "raw_power_no_contactor"
+
+    def _wallbox_kw(self):
+        return self.wallbox_reading()[0]
 
     def assisted_charging(self):
         """Fresh dedicated-charger power can trigger ONLY an unexpected STOP."""
@@ -391,7 +434,11 @@ class LiveChargeController:
                         and self._charger_setting("charger_power_entity") == selected_charger):
                     self.hass.async_create_task(self.auto.async_tick())
             self._unsubs.append(
-                async_track_state_change_event(self.hass, [selected_charger], charger_changed)
+                async_track_state_change_event(
+                    self.hass, [selected_charger] + (
+                        [self.wallbox_contactor] if self.wallbox_contactor else []
+                    ), charger_changed
+                )
             )
 
     async def async_arm(self, enabled):
