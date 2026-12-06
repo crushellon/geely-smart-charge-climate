@@ -2,9 +2,27 @@
 
 An early **experimental integration** for Home Assistant, designed for the **Geely EX5** using community Geely Connect telemetry. Other Geely models have not been verified.
 
-**Current build (v0.3.26 — optional Tesla contactor-validated wallbox power; vehicle validation ongoing):** Automatic charging is a persistent user setting, no developer Off/Monitor/Active or arm-test controls are exposed. The controller restores scheduled-charge ownership and completion history after Home Assistant restart rather than issuing a blind START. A manual charge temporarily pauses the automatic controller and restores the previously enabled preference after its confirmed end; releasing Emergency Stop restores that preference only if it was enabled. Charging-linked Cool/Warm runs whenever the specific EV Control departure day's comfort is enabled alongside its charging schedule. The separate Independent climate schedules enabled switch controls only the seven appointments on Climate Scheduler. Both functions retain manual climate priority and saved session ownership. **This is still a pre-release: verify restart recovery and climate on your own vehicle before relying on unattended operation.** Disable old charging and automatic climate controllers before testing. See [the v0.3.11 integration test plan](docs/persistent-auto-live-climate-test.md).
+**Current build (v0.3.27 — manual charge start verification and bounded recovery; vehicle validation ongoing):** Automatic charging is a persistent user setting, no developer Off/Monitor/Active or arm-test controls are exposed. The controller restores scheduled-charge ownership and completion history after Home Assistant restart rather than issuing a blind START. A manual charge temporarily pauses the automatic controller and restores the previously enabled preference after its confirmed end; releasing Emergency Stop restores that preference only if it was enabled. Charging-linked Cool/Warm runs whenever the specific EV Control departure day's comfort is enabled alongside its charging schedule. The separate Independent climate schedules enabled switch controls only the seven appointments on Climate Scheduler. Both functions retain manual climate priority and saved session ownership. **This is still a pre-release: verify restart recovery and climate on your own vehicle before relying on unattended operation.** Disable old charging and automatic climate controllers before testing. See [the v0.3.11 integration test plan](docs/persistent-auto-live-climate-test.md).
 
 **Public charging responsibility:** Turn **Public charging mode ON before connecting to any public charger**, and turn it OFF when returning to normal automatic charging. The integration does not detect home location or public charging automatically. When ON, automatic charging starts, unexpected-charge stops and manual charging commands from this integration are suppressed. The native switch persists across Home Assistant restarts. Existing `input_boolean.ev_public_charging_mode` installations are still honoured as an additional interlock, so both must be OFF to resume normal charging. The optional Tesla Wall Connector is never required for core control.
+
+## Manual charge start verification (v0.3.27)
+
+Manual 80%, 100% and chosen-target buttons retain explicit intent while
+Geely plug, SOC, switch and power reports settle. Stale telemetry is not
+used to issue START; a cached at-target SOC is rechecked after the press.
+After START, the existing 15-second checks continue for up to ten minutes.
+A configured Geely power sensor must show fresh positive power to confirm
+charging; an optimistic switch ON or service acceptance alone is not enough.
+Up to three START attempts are allowed, at least 90 seconds apart, only
+with fresh post-command OFF/zero reports, confirmed plug, safe SOC and
+clear interlocks. A service exception also goes through verification rather
+than immediately issuing STOP. Unconfirmed starts ultimately follow safe
+STOP verification. Explicit STOP, emergency, public mode and confirmed
+unplug take priority; retries are not restored after restart. Once running,
+distinct fresh OFF/zero reports spanning at least one minute are needed
+before declaring a natural end; target and emergency stops remain immediate.
+No climate, learning or automatic scheduling changes are included.
 
 ## Optional wallbox power correction (v0.3.26)
 
