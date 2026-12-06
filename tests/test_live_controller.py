@@ -584,6 +584,143 @@ class LiveControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.controller.active_target, 100)
         self.assertEqual([c[1] for c in self.services.calls], ["turn_on"])
 
+    def manual_test_clock(self):
+        old = env["dt_util"].utcnow
+        clock = {"now": datetime.now(timezone.utc)}
+        env["dt_util"].utcnow = lambda: clock["now"]
+        self.addCleanup(setattr, env["dt_util"], "utcnow", old)
+        return clock
+
+    def manual_report(self, clock, **states):
+        for key, value in states.items():
+            entity = {"plug": "binary_sensor.plug", "soc": "sensor.battery",
+                      "switch": "switch.car", "power": "sensor.power"}[key]
+            self.states.data[entity] = SimpleNamespace(
+                state=value, last_reported=clock["now"]
+            )
+
+    async def test_manual_waits_for_fresh_battery_after_press(self):
+        clock = self.manual_test_clock()
+        self.manual_report(clock, plug="on", soc="80", switch="off", power="0")
+        self.states.data["sensor.battery"].last_reported -= timedelta(minutes=5)
+        await self.controller.async_start_manual(80)
+        self.assertEqual(self.controller.pending_manual_target, 80)
+        self.assertEqual(self.services.calls, [])
+        clock["now"] += timedelta(seconds=30)
+        self.manual_report(clock, plug="on", soc="72", switch="off", power="0")
+        # Simulate delayed power after ON.
+        async def delayed(*args, **kwargs):
+            self.services.calls.append(("switch", "turn_on", "switch.car"))
+        self.services.async_call = delayed
+        await self.controller.async_tick()
+        self.assertEqual(self.controller.status, "STARTING")
+        self.assertEqual(len(self.services.calls), 1)
+
+    async def test_manual_start_waits_beyond_three_minutes_for_power(self):
+        clock = self.manual_test_clock()
+        self.manual_report(clock, plug="on", soc="72", switch="off", power="0")
+        async def optimistic(*args, **kwargs):
+            self.services.calls.append(("switch", "turn_on", "switch.car"))
+            self.manual_report(clock, switch="on", power="0")
+        self.services.async_call = optimistic
+        await self.controller.async_start_manual(80)
+        self.assertFalse(self.controller.observed_active)
+        clock["now"] += timedelta(minutes=4)
+        self.manual_report(clock, plug="on", soc="72", switch="on", power="0")
+        await self.controller.async_tick()
+        self.assertEqual(self.controller.status, "STARTING")
+        self.assertEqual(len(self.services.calls), 1)
+        clock["now"] += timedelta(minutes=1)
+        self.manual_report(clock, switch="on", power="6.5")
+        await self.controller.async_tick()
+        self.assertTrue(self.controller.observed_active)
+        self.assertEqual(self.controller.status, "RUNNING")
+        self.assertEqual(len(self.services.calls), 1)
+
+    async def test_manual_start_retries_only_fresh_idle_after_command(self):
+        clock = self.manual_test_clock()
+        self.manual_report(clock, plug="on", soc="72", switch="off", power="0")
+        async def ignored(*args, **kwargs):
+            self.services.calls.append(("switch", "turn_on", "switch.car"))
+        self.services.async_call = ignored
+        await self.controller.async_start_manual(80)
+        clock["now"] += timedelta(seconds=95)
+        await self.controller.async_tick()
+        self.assertEqual(len(self.services.calls), 1)  # old OFF report
+        self.manual_report(clock, plug="on", soc="72", switch="off", power="0")
+        await self.controller.async_tick()
+        self.assertEqual(len(self.services.calls), 2)
+        await self.controller.async_tick()
+        self.assertEqual(len(self.services.calls), 2)  # no rapid retry
+        clock["now"] += timedelta(seconds=95)
+        self.manual_report(clock, plug="on", soc="73", switch="on", power="6.5")
+        await self.controller.async_tick()
+        self.assertTrue(self.controller.observed_active)
+        self.assertEqual(len(self.services.calls), 2)
+
+    async def test_manual_service_error_recovers_if_vehicle_starts(self):
+        clock = self.manual_test_clock()
+        self.manual_report(clock, plug="on", soc="72", switch="off", power="0")
+        async def uncertain(*args, **kwargs):
+            self.services.calls.append(("switch", "turn_on", "switch.car"))
+            raise RuntimeError("vehicle request pending")
+        self.services.async_call = uncertain
+        await self.controller.async_start_manual(80)
+        self.assertTrue(self.controller.owned)
+        self.assertEqual(self.controller.manual_start_error, "RuntimeError")
+        clock["now"] += timedelta(minutes=4)
+        self.manual_report(clock, plug="on", soc="72", switch="on", power="6.5")
+        await self.controller.async_tick()
+        self.assertTrue(self.controller.observed_active)
+        self.assertEqual(len(self.services.calls), 1)
+
+    async def test_manual_start_timeout_stops_without_unbounded_retries(self):
+        clock = self.manual_test_clock()
+        self.manual_report(clock, plug="on", soc="72", switch="off", power="0")
+        async def ignored(domain, action, data, blocking):
+            self.services.calls.append((domain, action, data["entity_id"]))
+        self.services.async_call = ignored
+        await self.controller.async_start_manual(80)
+        for _ in range(3):
+            clock["now"] += timedelta(seconds=95)
+            self.manual_report(clock, plug="on", soc="72", switch="off", power="0")
+            await self.controller.async_tick()
+        self.assertEqual(self.controller.manual_start_attempts, 3)
+        clock["now"] += timedelta(minutes=6)
+        self.manual_report(clock, plug="on", soc="72", switch="off", power="0")
+        await self.controller.async_tick()
+        self.assertEqual([c[1] for c in self.services.calls],
+                         ["turn_on", "turn_on", "turn_on", "turn_off"])
+
+    async def test_manual_stop_cancels_start_recovery(self):
+        clock = self.manual_test_clock()
+        self.manual_report(clock, plug="on", soc="72", switch="off", power="0")
+        async def ignored(domain, action, data, blocking):
+            self.services.calls.append((domain, action, data["entity_id"]))
+        self.services.async_call = ignored
+        await self.controller.async_start_manual(80)
+        await self.controller.async_stop()
+        clock["now"] += timedelta(minutes=2)
+        self.manual_report(clock, plug="on", soc="72", switch="off", power="0")
+        await self.controller.async_tick()
+        self.assertEqual([c[1] for c in self.services.calls], ["turn_on", "turn_off"])
+
+    async def test_running_manual_ignores_repeated_cached_off_observations(self):
+        clock = self.manual_test_clock()
+        self.manual_report(clock, plug="on", soc="72", switch="on", power="6.5")
+        await self.controller.async_start_manual(80)  # adopt observed charge
+        clock["now"] += timedelta(minutes=2)
+        self.manual_report(clock, switch="off", power="0")
+        await self.controller.async_tick()
+        clock["now"] += timedelta(seconds=65)
+        await self.controller.async_tick()
+        await self.controller.async_tick()
+        self.assertTrue(self.controller.owned)
+        self.manual_report(clock, switch="on", power="6.5")
+        await self.controller.async_tick()
+        self.assertTrue(self.controller.owned)
+        self.assertEqual(self.controller.off_observations, 0)
+
     async def test_manual_start_pauses_auto_until_resume(self):
         self.controller.auto.mode = "Active"
         await self.controller.async_start_manual(80)

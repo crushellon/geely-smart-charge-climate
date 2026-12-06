@@ -600,6 +600,17 @@ class ManualChargingStatusSensor(GeelyObservedBase):
                 if runtime.pending_manual_until else None
             ),
             "owns_manual_session": runtime.owned,
+            "start_attempts": runtime.manual_start_attempts,
+            "start_last_attempt": (
+                runtime.manual_start_last_attempt.isoformat()
+                if runtime.manual_start_last_attempt else None
+            ),
+            "start_verification_until": (
+                runtime.manual_start_until.isoformat()
+                if runtime.manual_start_until else None
+            ),
+            "start_service_error": runtime.manual_start_error,
+            "start_confirmed": runtime.observed_active,
             "stop_pending": runtime.stop_requested_at is not None,
             "automatic_charging_paused_during_manual": runtime.auto.mode == "Off",
             "charging_observed": runtime._vehicle_indicates_charging(),

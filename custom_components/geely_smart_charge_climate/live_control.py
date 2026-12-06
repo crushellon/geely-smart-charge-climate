@@ -67,7 +67,16 @@ class LiveChargeController:
         # Never restore this transient intent after an HA restart.
         self.pending_manual_target = None
         self.pending_manual_until = None
+        self.pending_manual_requested_at = None
         self.pending_manual_seen_plug = False
+        # Start acceptance is not physical charging. Keep the explicit
+        # owner until fresh feedback verifies it or bounded recovery fails.
+        self.manual_start_attempts = 0
+        self.manual_start_last_attempt = None
+        self.manual_start_until = None
+        self.manual_start_error = None
+        self.manual_off_since = None
+        self.manual_off_report = None
         self.session_start_soc = None
         self.started_at = None
         self._manual_recovery_started = None
@@ -492,6 +501,7 @@ class LiveChargeController:
     def _clear_manual_request(self):
         self.pending_manual_target = None
         self.pending_manual_until = None
+        self.pending_manual_requested_at = None
         self.pending_manual_seen_plug = False
 
     def _manual_request_guard(self):
@@ -532,7 +542,8 @@ class LiveChargeController:
                 self._manual_request_failed(guard)
                 return
             self.pending_manual_target = int(chosen)
-            self.pending_manual_until = dt_util.utcnow() + timedelta(minutes=10)
+            self.pending_manual_requested_at = dt_util.utcnow()
+            self.pending_manual_until = self.pending_manual_requested_at + timedelta(minutes=10)
             self.pending_manual_seen_plug = self._raw(self.plug) == "on"
             await self._process_manual_request_locked()
 
@@ -606,8 +617,23 @@ class LiveChargeController:
                 self.message = f"Manual {target}% queued; waiting for consistent Geely charging data"
                 self._notify()
                 return
+            # A cached SOC from before the drive can already equal the
+            # requested target. Don't discard a just-pressed manual request
+            # on that old reading. Wait for fresh post-press battery data.
             if soc >= target and not flowing:
+                if not self._manual_report_fresh(self.battery, since=self.pending_manual_requested_at):
+                    self.status = "WAITING_FOR_VEHICLE"
+                    self.message = f"Manual {target}% queued; waiting for fresh battery reading"
+                    self._notify()
+                    return
                 self._manual_request_failed("Battery already at or above target")
+                return
+            if not all(self._manual_report_fresh(entity) for entity in (
+                    self.plug, self.battery, self.charging_switch, self.charging_power
+            ) if entity):
+                self.status = "WAITING_FOR_VEHICLE"
+                self.message = f"Manual {target}% queued; waiting for fresh Geely telemetry"
+                self._notify()
                 return
             # No safety/verification path is bypassed. All locks remain held
             # until ownership and the persistent session record are installed.
@@ -773,32 +799,131 @@ class LiveChargeController:
         self.stop_requested_at = None
         self.stop_attempts = 0
         self.off_observations = 0
-        self.status = "STARTING"
-        self.message = f"Sending Geely charging start for target {self.active_target}%"
-        self._notify()
+        self.manual_off_since = None
+        self.manual_off_report = None
+        self.manual_start_attempts = 0
+        self.manual_start_last_attempt = None
+        self.manual_start_until = None
+        self.manual_start_error = None
         if adopt:
             self.status = "RUNNING"
             self.message = f"Existing home charge taken over; manual {self.active_target}% target"
             self._notify()
             return
+        self.manual_start_until = self.started_at + timedelta(minutes=10)
+        await self._send_manual_start_locked()
+
+    def _manual_report_time(self, entity):
+        state = self._state(entity)
+        stamp = (getattr(state, "last_reported", None)
+                 or getattr(state, "last_updated", None))
+        if isinstance(stamp, datetime) and stamp.tzinfo is not None:
+            return stamp
+        return None
+
+    def _manual_report_fresh(self, entity, since=None):
+        stamp = self._manual_report_time(entity)
+        if stamp is None:
+            return False
+        age = (dt_util.utcnow() - stamp).total_seconds()
+        return -5 <= age <= 180 and (since is None or stamp > since)
+
+    def _manual_start_confirmed(self):
+        """Power, not an optimistic switch ON, confirms a sensor-equipped car."""
+        entity = self.charging_power or self.charging_switch
+        return (self._manual_report_fresh(entity, since=self.manual_start_last_attempt)
+                and (self._power_active() if self.charging_power
+                     else self._raw(self.charging_switch) == "on"))
+
+    def _manual_idle_after(self, since=None):
+        """Positive, fresh OFF/zero data; never treat unknown as stopped."""
+        if (self._raw(self.charging_switch) != "off"
+                or not self._manual_report_fresh(self.charging_switch, since=since)):
+            return False
+        if not self.charging_power:
+            return True
+        try:
+            power = float(self._raw(self.charging_power))
+            return (isfinite(power) and 0 <= power <= 0.25
+                    and self._manual_report_fresh(self.charging_power, since=since))
+        except (ValueError, TypeError):
+            return False
+
+    def _confirm_manual_start(self):
+        self.observed_active = True
+        self.manual_start_until = None
+        self.manual_off_since = None
+        self.manual_off_report = None
+        self.off_observations = 0
+        self.status = "RUNNING"
+        self.message = (f"Manual charge active, {self.active_target}% target"
+                        if self.active_target < 100
+                        else "Manual full charge: Geely controls termination")
+        self._notify()
+
+    async def _send_manual_start_locked(self):
+        """One bounded START attempt; verify afterward even on service error."""
+        self.manual_start_attempts += 1
+        self.manual_start_last_attempt = dt_util.utcnow()
+        self.status = "STARTING"
+        self.message = (
+            f"Manual {self.active_target}%: START attempt {self.manual_start_attempts}/3; "
+            "waiting for Geely charging feedback"
+        )
+        self._notify()
         try:
             await self.hass.services.async_call(
                 "switch", "turn_on",
                 {"entity_id": self.charging_switch},
                 blocking=True,
             )
+            self.manual_start_error = None
         except Exception as exc:
-            _LOGGER.exception("Geely manual charge start failed")
-            # The request may have reached the vehicle before HA errored.
-            await self._stop_locked("Start failed; attempted safe stop")
-            self.status = "ERROR"
-            self.message = f"Start service error: {type(exc).__name__}"
+            _LOGGER.exception("Geely manual charge start request failed")
+            # A failed response does not prove the vehicle did not receive ON.
+            # Retain ownership, observe, then retry only on fresh OFF/zero.
+            self.manual_start_error = type(exc).__name__
+        if self._manual_start_confirmed():
+            self._confirm_manual_start()
+        else:
+            self.status = "STARTING"
+            self.message = (
+                f"Manual {self.active_target}%: waiting for charge confirmation "
+                f"(attempt {self.manual_start_attempts}/3)"
+            )
             self._notify()
+
+    async def _verify_manual_start_locked(self, soc):
+        """Called on every source change and 15-second tick during startup."""
+        if self._manual_start_confirmed():
+            self._confirm_manual_start()
             return
-        self.status = "RUNNING"
-        self.message = (f"Manual charge active, {self.active_target}% target"
-                        if self.active_target < 100
-                        else "Manual full charge: Geely controls termination")
+        now = dt_util.utcnow()
+        if (self._raw(self.plug) == "off"
+                and self._manual_report_fresh(self.plug, since=self.manual_start_last_attempt)):
+            await self._stop_locked("Vehicle unplugged during manual charging start")
+            return
+        if now >= self.manual_start_until:
+            await self._stop_locked("Manual charge did not confirm within 10 minutes")
+            return
+        # Don't race a delayed or accepted ON, or retry against stale OFF.
+        # A dedicated charger can veto a duplicate start but never grants it.
+        if (self.manual_start_attempts < 3
+                and now - self.manual_start_last_attempt >= timedelta(seconds=90)
+                and self._raw(self.plug) == "on"
+                and self._manual_report_fresh(self.plug)
+                and self._manual_report_fresh(self.battery)
+                and soc is not None and isfinite(soc) and 0 <= soc < self.active_target
+                and self._manual_idle_after(self.manual_start_last_attempt)
+                and not self.assisted_charging()
+                and not self._manual_request_guard()):
+            await self._send_manual_start_locked()
+            return
+        self.status = "STARTING"
+        self.message = (
+            f"Manual {self.active_target}%: waiting for charge confirmation "
+            f"(attempt {self.manual_start_attempts}/3)"
+        )
         self._notify()
 
     async def _stop_locked(self, reason):
@@ -849,7 +974,15 @@ class LiveChargeController:
         learning = getattr(self, "rate_learning_sensor", None)
         if learning is not None:
             learning.finish_session(self.started_at, self.active_target, status)
-        if self.started_at is not None and status in ("STOPPED", "COMPLETED", "INTERRUPTED"):
+        if (self.started_at is not None and status == "STOPPED"
+                and not self.observed_active
+                and self.stop_note == "Manual charge did not confirm within 10 minutes"):
+            self.push.emit(
+                f"manual:start-unconfirmed:{self.started_at.isoformat()}",
+                "Geely manual charge not started",
+                f"{self.active_target}% requested · Charging never confirmed within 10 min; stopped.",
+            )
+        elif self.started_at is not None and status in ("STOPPED", "COMPLETED", "INTERRUPTED"):
             self.push.charging_ended(
                 automatic=False, session_id=self.started_at.isoformat(),
                 start_soc=self.session_start_soc, end_soc=self._raw(self.battery),
@@ -864,6 +997,9 @@ class LiveChargeController:
         self.session_start_soc = None
         self.started_at = None
         self.observed_active = False
+        self.manual_start_until = None
+        self.manual_off_since = None
+        self.manual_off_report = None
         self.stop_requested_at = None
         self.stop_started_at = None
         self.stop_attempts = 0
@@ -1070,20 +1206,38 @@ class LiveChargeController:
                 )
                 return
 
-            if self._raw(self.charging_switch) == "on" or self._power_active():
+            if self.manual_start_until is not None and not self.observed_active:
+                await self._verify_manual_start_locked(soc)
+                return
+
+            # Once genuinely running, require distinct fresh OFF/zero
+            # reports over at least a minute. Multiple ticks on the same
+            # cached state must not end a manual charge prematurely.
+            if self._manual_start_confirmed():
                 self.observed_active = True
                 self.off_observations = 0
-            elif self.observed_active:
-                self.off_observations += 1
+                self.manual_off_since = None
+                self.manual_off_report = None
+            elif self.observed_active and self._manual_idle_after():
+                report = self._manual_report_time(self.charging_switch)
+                if self.charging_power:
+                    report = min(report, self._manual_report_time(self.charging_power))
+                if self.manual_off_report is None:
+                    self.manual_off_since = dt_util.utcnow()
+                    self.off_observations = 1
+                elif report > self.manual_off_report:
+                    self.off_observations += 1
+                if self.manual_off_report is None or report > self.manual_off_report:
+                    self.manual_off_report = report
+            else:
+                self.off_observations = 0
+                self.manual_off_since = None
+                self.manual_off_report = None
 
-            elapsed = (
-                dt_util.utcnow() - self.started_at
-                if self.started_at else timedelta(0)
-            )
-            if not self.observed_active and elapsed >= timedelta(minutes=3):
-                await self._stop_locked("Charge did not confirm after 3 minutes")
-                return
-            if self.observed_active and self.off_observations >= 2 and elapsed >= timedelta(seconds=60):
+            if (self.observed_active and self.off_observations >= 2
+                    and self.manual_off_since is not None
+                    and dt_util.utcnow() - self.manual_off_since >= timedelta(seconds=60)):
+
                 if soc is not None and (
                         soc >= self.active_target
                         or (self.active_target == 100 and soc >= 99)):
