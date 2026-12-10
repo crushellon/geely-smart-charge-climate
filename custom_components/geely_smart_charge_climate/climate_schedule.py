@@ -49,9 +49,9 @@ def validate_field(field: str, value):
             raise ValueError("Time must be HH:MM")
     elif field == "temperature":
         if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or not isfinite(value) or not 16 <= value <= 30
+                or not isfinite(value) or not 15.5 <= value <= 30
                 or (value * 2) % 1):
-            raise ValueError("Temperature must be 16–30 in 0.5°C steps")
+            raise ValueError("Temperature must be 15.5–30 in 0.5°C steps")
         value = float(value)
     elif field in SEAT_FIELDS:
         if value not in SEAT_MODES:

@@ -82,7 +82,7 @@ class ClimateSlotNumber(ClimateScheduleSetting, NumberEntity):
     def __init__(self, hass, entry, slot, field):
         super().__init__(hass, entry, slot, field)
         if field == "temperature":
-            self._attr_native_min_value = 16
+            self._attr_native_min_value = FIELDS['temperature']['min']
             self._attr_native_max_value = 30
             self._attr_native_step = 0.5
             self._attr_native_unit_of_measurement = "°C"
@@ -166,7 +166,7 @@ class ManualCabinTempNumber(NumberEntity):
     _attr_name = "Custom cabin temperature"
     _attr_icon = "mdi:thermometer"
     _attr_mode = NumberMode.SLIDER
-    _attr_native_min_value = 16
+    _attr_native_min_value = FIELDS['temperature']['min']
     _attr_native_max_value = 30
     _attr_native_step = 0.5
     _attr_native_unit_of_measurement = "°C"
