@@ -6,7 +6,7 @@ A changed value is configuration only; it cannot call climate services.
 
 PROFILES = ("warm", "cool")
 FIELDS = {
-    "temperature": {"min": 16, "max": 30, "default": 22, "unit": "°C"},
+    "temperature": {"min": 15.5, "max": 30, "default": 22, "unit": "°C"},
     "driver_seat_heat": {"min": 0, "max": 3, "default": 0},
     "passenger_seat_heat": {"min": 0, "max": 3, "default": 0},
     "driver_seat_vent": {"min": 0, "max": 3, "default": 0},

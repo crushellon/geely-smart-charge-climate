@@ -29,6 +29,13 @@ class ComfortTests(unittest.TestCase):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 module.validate_field(field, value)
 
+    def test_lowest_temperature_supported_for_both_profiles(self):
+        for profile in ("warm", "cool"):
+            options = module.set_value({}, profile, "temperature", 15.5)
+            self.assertEqual(module.get_value(options, profile, "temperature"), 15.5)
+        with self.assertRaises(ValueError):
+            module.validate_field("temperature", 15)
+
     def test_half_degree_temperature_supported(self):
         options = module.set_value({}, "cool", "temperature", 16.5)
         self.assertEqual(module.get_value(options, "cool", "temperature"), 16.5)

@@ -51,6 +51,14 @@ class ClimateScheduleTests(unittest.TestCase):
         event = module.next_event(self.now, o)
         self.assertEqual(event["ready_by"].date(), (self.now + timedelta(days=7)).date())
 
+    def test_lowest_temperature_supported_in_every_slot(self):
+        options = {}
+        for slot in module.SLOTS:
+            options = module.update_slot(options, slot, "temperature", 15.5)
+            self.assertEqual(module.get_slot(options, slot)["temperature"], 15.5)
+        with self.assertRaises(ValueError):
+            module.update_slot(options, 1, "temperature", 15)
+
     def test_validation(self):
         for field, value in (("ready_time", "25:00"), ("temperature", 22.25),
                              ("lead_minutes", 125), ("day", "Funday"),

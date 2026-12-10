@@ -96,6 +96,26 @@ class ManualClimateTests(unittest.IsolatedAsyncioTestCase):
             "entity_id": self.vehicle["driver_heat"], "option": "Off",
         }), self.services.calls)
 
+    async def test_minimum_temperature_passes_unchanged_to_geely(self):
+        self.entry.options["cool"]["temperature"] = 15.5
+        self.entry.options["manual_cabin_temperature"] = 15.5
+        for action in ("Cool", "custom"):
+            self.services.calls.clear()
+            self.assertTrue(await self.control.apply(action))
+            self.assertIn(("climate", "set_temperature", {
+                "entity_id": self.vehicle["climate"],
+                "temperature": 15.5, "hvac_mode": "heat_cool",
+            }), self.services.calls)
+        self.services.calls.clear()
+        self.assertTrue(await self.control.apply_scheduled({
+            "temperature": 15.5, "driver_seat": "Vent High",
+            "passenger_seat": "Vent Low", "steering_heat": False,
+        }))
+        self.assertIn(("climate", "set_temperature", {
+            "entity_id": self.vehicle["climate"],
+            "temperature": 15.5, "hvac_mode": "heat_cool",
+        }), self.services.calls)
+
     async def test_busy_command_retries_and_succeeds(self):
         original = self.services.async_call
         attempts = []

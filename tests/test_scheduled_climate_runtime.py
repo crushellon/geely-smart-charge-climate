@@ -433,7 +433,7 @@ class ScheduledClimateTests(unittest.IsolatedAsyncioTestCase):
         opts = linked.set_value(opts, "monday", "profile", "Cool")
         opts = linked.set_timing(opts, "lead_minutes", 20)
         opts = linked.set_timing(opts, "hold_minutes", 30)
-        opts = comfort.set_value(opts, "cool", "temperature", 16)
+        opts = comfort.set_value(opts, "cool", "temperature", 15.5)
         opts = comfort_display.set_seat_mode(opts, "cool", "driver", "Vent High")
         opts = comfort_display.set_seat_mode(opts, "cool", "passenger", "Vent High")
         self.entry.options = opts
@@ -444,7 +444,7 @@ class ScheduledClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.controller.status, "RUNNING")
         self.assertEqual(self.controller.active["kind"], "linked")
         self.assertEqual([x[0] for x in self.climate.calls], ["on"])
-        self.assertEqual(self.climate.calls[0][1]["temperature"], 16)
+        self.assertEqual(self.climate.calls[0][1]["temperature"], 15.5)
         self.assertEqual(self.climate.calls[0][1]["driver_seat"], "Vent High")
         self.assertEqual(self.climate.calls[0][1]["passenger_seat"], "Vent High")
         clock["now"] = datetime(2026, 11, 23, 7, 29,
