@@ -6,6 +6,8 @@ adapter only applies or turns OFF vehicle climate/seats/steering.
 """
 import asyncio
 import logging
+from datetime import datetime
+from math import isfinite
 
 from .comfort import get_value
 from .comfort_display import get_seat_mode
@@ -40,6 +42,58 @@ class ManualClimateController:
         self.status = "IDLE"
         self.message = "Manual cabin climate ready"
         self._lock = asyncio.Lock()
+        battery = entry.data["battery_entity"]
+        self.telemetry = {}
+        if battery.startswith("sensor.") and battery.endswith("_battery"):
+            stem = battery[len("sensor."):-len("_battery")]
+            self.telemetry = {
+                key: f"sensor.{stem}_{key}" for key in
+                ("car_reported_at", "speed", "engine_state", "total_mileage",
+                 "interior_temperature")
+            }
+
+    def vehicle_feedback(self):
+        """Use the vehicle's own snapshot timestamp, not HA poll timestamps."""
+        def state(key):
+            entity = self.telemetry.get(key)
+            reading = self.hass.states.get(entity) if entity else None
+            return reading.state if reading is not None else None
+
+        def numeric(key):
+            try:
+                value = float(state(key))
+                return value if isfinite(value) and value >= 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        try:
+            stamp = datetime.fromisoformat(str(state("car_reported_at")).replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = None
+        except (ValueError, TypeError):
+            stamp = None
+        speed = numeric("speed")
+        engine = str(state("engine_state")).lower().replace("-", "_")
+        running = engine in ("running", "engine_running", "1")
+        parked = engine in ("off", "engine_off", "0") and speed == 0
+        climate = self.hass.states.get(self.entities.get("climate")) if self.entities.get("climate") else None
+        return {
+            "at": stamp, "driving": True if running or (speed is not None and speed > 0)
+            else False if parked else None,
+            "odometer": numeric("total_mileage"),
+            "climate": getattr(climate, "state", None),
+        }
+
+    async def retry_manual_cabin(self, action):
+        """Retry only the cabin; don't repeat successful seat/wheel commands."""
+        async with self._lock:
+            temp = (self.entry.options.get("manual_cabin_temperature", 22.0)
+                    if action == "custom"
+                    else get_value(self.entry.options, action.lower(), "temperature"))
+            return await self._request(
+                "climate", "set_temperature", self.entities.get("climate"),
+                temperature=float(temp), hvac_mode="heat_cool",
+            )
 
     def _reported_off(self, entity):
         state = self.hass.states.get(entity) if entity else None

@@ -176,6 +176,72 @@ class ScheduledClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([v for v in self.push.events
                               if v[0] == "climate" and v[1]["action"] == "off"]), 1)
 
+    async def test_manual_cool_verifies_later_and_retries_only_cabin(self):
+        feedback = {"at": clock["now"], "driving": False, "climate": "off"}
+        self.climate.vehicle_feedback = lambda: dict(feedback)
+        async def retry(action):
+            self.climate.calls.append(("retry_cabin", action))
+            return True
+        self.climate.retry_manual_cabin = retry
+        await self.controller.async_request_manual("Cool")
+        self.assertEqual(self.push.events, [])
+        clock["now"] += timedelta(seconds=95)
+        # A fresh HA poll of a cached car snapshot must not cause a retry.
+        await self.controller.async_tick()
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+        feedback["at"] = clock["now"]
+        await self.controller.async_tick()
+        self.assertEqual(self.climate.calls[-1], ("retry_cabin", "Cool"))
+        clock["now"] += timedelta(seconds=65)
+        feedback.update(at=clock["now"], climate="heat_cool")
+        await self.controller.async_tick()
+        self.assertTrue(self.controller._manual_verified)
+        self.assertEqual(len(self.push.events), 1)
+        await self.controller.async_tick()
+        self.assertEqual(len(self.push.events), 1)
+
+    async def test_manual_drive_ends_ownership_without_off_or_retry(self):
+        feedback = {"at": clock["now"], "driving": False, "climate": "off"}
+        self.climate.vehicle_feedback = lambda: dict(feedback)
+        await self.controller.async_request_manual("Cool")
+        alarm = alarm_events[-1]
+        clock["now"] += timedelta(minutes=15)
+        feedback.update(at=clock["now"], driving=True, climate="heat_cool")
+        await self.controller.async_tick()
+        self.assertFalse(self.controller.manual_override)
+        self.assertTrue(alarm["cancelled"])
+        self.assertIsNone(self.controller.manual_expires_at)
+        self.assertFalse(self.entry.options["manual_climate_override"])
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+        clock["now"] += timedelta(minutes=20)
+        await self.controller.async_tick()
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+
+    async def test_manual_missed_short_drive_detected_by_odometer(self):
+        feedback = {"at": clock["now"], "driving": False, "odometer": 100.0,
+                    "climate": "heat_cool"}
+        self.climate.vehicle_feedback = lambda: dict(feedback)
+        await self.controller.async_request_manual("Cool")
+        clock["now"] += timedelta(minutes=2)
+        feedback["at"] = clock["now"]
+        await self.controller.async_tick()
+        self.assertTrue(self.controller.manual_override)
+        clock["now"] += timedelta(minutes=10)
+        feedback.update(at=clock["now"], odometer=105.0)
+        await self.controller.async_tick()
+        self.assertFalse(self.controller.manual_override)
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+
+    async def test_manual_start_timeout_warns_without_blind_retry(self):
+        self.climate.vehicle_feedback = lambda: {}
+        await self.controller.async_request_manual("Cool")
+        clock["now"] += timedelta(minutes=5)
+        await self.controller.async_tick()
+        self.assertEqual(len(self.push.events), 1)
+        self.assertIn("not confirmed", self.push.events[0][2])
+        self.assertTrue(self.controller.manual_override)
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+
     async def test_manual_30_minute_auto_off_is_silent_on_success(self):
         await self.controller.async_manual_override("Cool")
         clock["now"] += timedelta(minutes=30)

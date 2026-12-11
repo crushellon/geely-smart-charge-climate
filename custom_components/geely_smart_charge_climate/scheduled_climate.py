@@ -45,6 +45,21 @@ class ScheduledClimateController:
         self._manual_off_retry_at = None
         self._manual_off_attempts = 0
         self._manual_timer_unsub = None
+        self._manual_action = None
+        self._manual_verify_after = None
+        self._manual_verify_deadline = None
+        self._manual_attempts = 0
+        self._manual_verified = False
+        self._manual_command_at = None
+        self._manual_drive_baseline = self.entry.options.get("manual_climate_drive_baseline")
+        try:
+            self._manual_started_at = datetime.fromisoformat(
+                self.entry.options.get("manual_climate_started_at", "")
+            )
+            if self._manual_started_at.tzinfo is None:
+                self._manual_started_at = None
+        except (TypeError, ValueError):
+            self._manual_started_at = None
         pending = self.entry.options.get("climate_pending_stop_verification")
         self._pending_stop_verification = (
             pending if isinstance(pending, dict) and pending.get("deadline") else None
@@ -130,43 +145,162 @@ class ScheduledClimateController:
         )
 
     async def async_manual_override(self, action):
-        """Manual Cool/Warm/Custom takes priority; Off releases it for later slots."""
+        """Record manual ownership and suppress the current occurrence."""
         async with self._lock:
-            # Do not turn off cabin when a manual command is about to replace
-            # scheduled commands. Suppress this occurrence, so an OFF command
-            # cannot cause a currently open schedule to immediately restart.
-            candidates = candidate_windows(dt_util.now(), self.entry.options)
-            key = self.active["key"] if self.active else (
-                candidates[0]["key"] if candidates else None
+            self._manual_override_locked(action)
+
+    def _manual_override_locked(self, action):
+        # Do not turn off cabin when a manual command is about to replace
+        # scheduled commands. Suppress this occurrence, so an OFF command
+        # cannot cause a currently open schedule to immediately restart.
+        candidates = candidate_windows(dt_util.now(), self.entry.options)
+        key = self.active["key"] if self.active else (
+            candidates[0]["key"] if candidates else None
+        )
+        if key:
+            self.suppressed_key = key
+        if self.active:
+            self._mark_finished(self.active["key"])
+            self.active = None
+        self.manual_override = action != "off"
+        self._manual_started_at = dt_util.now() if self.manual_override else None
+        self._manual_drive_baseline = None
+        self._manual_action = None
+        self._manual_verified = False
+        self._manual_attempts = 0
+        self._manual_verify_after = None
+        self._manual_verify_deadline = None
+        self._manual_command_at = None
+        self.manual_expires_at = (
+            dt_util.now() + MANUAL_COMFORT_MAX
+            if self.manual_override else None
+        )
+        self._manual_off_attempts = 0
+        self._manual_off_retry_at = None
+        self._arm_manual_expiry()
+        self.status = "MANUAL" if self.manual_override else "IDLE"
+        self.message = (
+            "Manual climate active; automatic OFF in 30 minutes"
+            if self.manual_override else
+            "Manual climate stopped; future schedules remain enabled"
+        )
+        self._persist(
+            manual_climate_override=self.manual_override,
+            manual_climate_expires_at=(
+                self.manual_expires_at.isoformat()
+                if self.manual_expires_at is not None else None
+            ),
+            climate_suppressed_occurrence=self.suppressed_key,
+            manual_climate_timeout_error=None,
+            manual_climate_started_at=(self._manual_started_at.isoformat()
+                                       if self._manual_started_at else None),
+            manual_climate_drive_baseline=None,
+        )
+
+    async def async_request_manual(self, action):
+        """Serialize the press, climate writes and follow-up verification."""
+        async with self._lock:
+            if action != "off" and (
+                    self.entry.options.get("emergency_stop", False) is True
+                    or self.manual._raw("input_boolean.ev_emergency_stop") == "on"):
+                return False
+            self._manual_override_locked(action)
+            success = await self.manual.climate.apply(action)
+            if action == "off":
+                return success
+            self._manual_action = action
+            self._manual_attempts = 1
+            self._manual_command_at = dt_util.now()
+            self._manual_verify_after = self._manual_command_at + timedelta(seconds=60)
+            self._manual_verify_deadline = min(
+                self._manual_command_at + timedelta(minutes=5), self.manual_expires_at
             )
-            if key:
-                self.suppressed_key = key
-            if self.active:
-                self._mark_finished(self.active["key"])
-                self.active = None
-            self.manual_override = action != "off"
-            self.manual_expires_at = (
-                dt_util.now() + MANUAL_COMFORT_MAX
-                if self.manual_override else None
-            )
-            self._manual_off_attempts = 0
-            self._manual_off_retry_at = None
-            self._arm_manual_expiry()
-            self.status = "MANUAL" if self.manual_override else "IDLE"
-            self.message = (
-                "Manual climate active; automatic OFF in 30 minutes"
-                if self.manual_override else
-                "Manual climate stopped; future schedules remain enabled"
-            )
-            self._persist(
-                manual_climate_override=self.manual_override,
-                manual_climate_expires_at=(
-                    self.manual_expires_at.isoformat()
-                    if self.manual_expires_at is not None else None
-                ),
-                climate_suppressed_occurrence=self.suppressed_key,
-                manual_climate_timeout_error=None,
-            )
+            self.status = "VERIFYING"
+            self.message = "Manual comfort requested; waiting for vehicle feedback"
+            self.manual.climate.status = "VERIFYING"
+            self.manual.climate.message = self.message
+            self.manual._notify()
+            return success
+
+    def _manual_feedback(self, now):
+        read = getattr(self.manual.climate, "vehicle_feedback", None)
+        feedback = read() if read else {}
+        stamp = feedback.get("at")
+        if (not isinstance(stamp, datetime) or stamp.tzinfo is None
+                or stamp > now + timedelta(seconds=5)):
+            return {}
+        return feedback
+
+    def _handoff_manual_drive(self, candidates):
+        """End remote ownership without changing the driver's in-car HVAC."""
+        for candidate in candidates:
+            self._mark_finished(candidate["key"])
+        self.manual_override = False
+        self.manual_expires_at = None
+        self._manual_action = None
+        self._manual_verify_deadline = None
+        self._manual_started_at = None
+        self._manual_drive_baseline = None
+        self._manual_off_retry_at = None
+        self._manual_off_attempts = 0
+        self._arm_manual_expiry()
+        self.status = "DRIVER_CONTROL"
+        self.message = "Manual preconditioning ended on next drive; vehicle controls climate"
+        self.manual.climate.status = self.status
+        self.manual.climate.message = self.message
+        self._persist(
+            manual_climate_override=False, manual_climate_expires_at=None,
+            manual_climate_started_at=None, manual_climate_drive_baseline=None,
+        )
+
+    async def _verify_manual_start(self, now, feedback):
+        if self._manual_action is None or self._manual_verify_deadline is None:
+            return
+        if now < self._manual_verify_after:
+            return
+        stamp = feedback.get("at")
+        fresh = (stamp is not None and stamp > self._manual_command_at
+                 and now - stamp <= timedelta(minutes=3))
+        mode = feedback.get("climate")
+        notifier = getattr(self.manual, "push", None)
+        key = f"manual:climate:start:{self._manual_started_at}"
+        label = {"Cool": "Comfort Cool", "Warm": "Comfort Warm",
+                 "custom": "Custom cabin temperature"}[self._manual_action]
+        if fresh and mode == "heat_cool" and feedback.get("driving") is not True:
+            self._manual_verified = True
+            self._manual_verify_deadline = None
+            self.status = "MANUAL"
+            self.message = "Vehicle reports cabin preconditioning active"
+            self.manual.climate.status = "RUNNING"
+            self.manual.climate.message = self.message
+            if notifier is not None:
+                notifier.emit(key, f"Geely {label} started",
+                              "Vehicle reports climate active; 30-minute maximum or next drive.")
+            self.manual._notify()
+            return
+        if now >= self._manual_verify_deadline:
+            self._manual_verify_deadline = None
+            self.status = "ERROR"
+            self.message = "Manual cabin climate start not confirmed; automatic OFF remains armed"
+            self.manual.climate.status = "ERROR"
+            self.manual.climate.message = self.message
+            if notifier is not None:
+                notifier.emit(key, f"Geely {label} not confirmed",
+                              "No fresh active climate report within five minutes. Check vehicle.")
+            self.manual._notify()
+            return
+        if (self._manual_attempts < 2 and fresh and mode == "off"
+                and feedback.get("driving") is False
+                and now - self._manual_command_at >= timedelta(seconds=90)
+                and not self.entry.options.get("emergency_stop", False)
+                and self.manual._raw("input_boolean.ev_emergency_stop") != "on"):
+            retry = getattr(self.manual.climate, "retry_manual_cabin", None)
+            if retry is not None:
+                self._manual_attempts += 1
+                await retry(self._manual_action)
+                self._manual_command_at = dt_util.now()
+                self._manual_verify_after = self._manual_command_at + timedelta(seconds=60)
+                self.manual._notify()
 
     def _verify_scheduled_stop(self, now):
         """Silence successful scheduled OFF; alert after delayed cloud feedback.
@@ -239,6 +373,22 @@ class ScheduledClimateController:
             available = {c["key"]: c for c in candidates}
 
             if self.manual_override:
+                feedback = self._manual_feedback(now)
+                stamp = feedback.get("at")
+                if (stamp is not None and self._manual_started_at is not None
+                        and stamp > self._manual_started_at):
+                    odometer = feedback.get("odometer")
+                    # Even if a short trip falls between polls, a change from
+                    # a known post-press parked baseline proves movement.
+                    moved = (odometer is not None and self._manual_drive_baseline is not None
+                             and odometer > self._manual_drive_baseline + 0.05)
+                    if feedback.get("driving") is True or moved:
+                        self._handoff_manual_drive(candidates)
+                        return
+                    if (feedback.get("driving") is False and odometer is not None
+                            and self._manual_drive_baseline is None):
+                        self._manual_drive_baseline = odometer
+                        self._persist(manual_climate_drive_baseline=odometer)
                 # Every manual Cool/Warm/Custom starts a fresh absolute
                 # 30-minute limit. The clock survives Home Assistant restarts.
                 if (self.manual_expires_at is None
@@ -316,6 +466,9 @@ class ScheduledClimateController:
 
                 if self._manual_timer_unsub is None:
                     self._arm_manual_expiry()
+                if self._manual_verify_deadline is not None:
+                    await self._verify_manual_start(now, feedback)
+                    return
                 self.status = "MANUAL"
                 self.message = (
                     "Manual comfort active until "
