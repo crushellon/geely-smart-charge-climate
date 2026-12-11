@@ -98,6 +98,7 @@ class DummyAutomatic:
 
 class DummyScheduledClimate:
     def __init__(self, manual):
+        self.manual = manual
         self.status = "IDLE"
         self.message = "No schedule"
         self.active = None
@@ -112,6 +113,12 @@ class DummyScheduledClimate:
 
     async def async_manual_result(self, action, success):
         self.events.append(("result", action, success))
+
+    async def async_manual_command(self, action):
+        await self.async_manual_override(action)
+        success = await self.manual.climate.apply(action)
+        await self.async_manual_result(action, success)
+        return success
 
     async def async_shutdown(self):
         return None

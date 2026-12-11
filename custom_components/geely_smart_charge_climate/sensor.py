@@ -534,6 +534,8 @@ class ManualClimateStatusSensor(SensorEntity):
             "message": self.entry.runtime_data.climate.message,
             "manual_only": True,
             "manual_comfort_active": scheduler.manual_override,
+            "start_verification_pending": scheduler.manual_start_check is not None,
+            "start_attempts": (scheduler.manual_start_check or {}).get("attempts"),
             "auto_off_after_minutes": 30,
             "manual_comfort_expires_at": (
                 expires.isoformat() if scheduler.manual_override and expires else None
