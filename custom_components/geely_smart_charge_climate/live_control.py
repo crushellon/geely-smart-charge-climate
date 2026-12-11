@@ -681,49 +681,17 @@ class LiveChargeController:
                 "Comfort activation blocked by Emergency STOP.",
             )
             return
-        await self.scheduled_climate.async_manual_override(action)
-        # The existing user button is the only ON path. A failed Geely call
-        # must not leave the schedule in MANUAL indefinitely.
-        success = await self.climate.apply(action)
-        await self.scheduled_climate.async_manual_result(action, success)
-        climate_entity = self.climate.entities.get("climate")
-        reported = self._raw(climate_entity)
-        expiry = self.scheduled_climate.manual_expires_at
-        duration = (
-            f" Auto-OFF by {dt_util.as_local(expiry).strftime('%I:%M %p')}."
-            if action != "off" and expiry is not None else ""
-        )
-        status = (
-            "Vehicle reports climate ON" if reported not in (
-                None, "off", "unknown", "unavailable"
-            ) and action != "off" else
-            "Vehicle reports all comfort functions OFF" if action == "off"
-            and getattr(self.climate, "off_confirmed", lambda: False)()
-            else "Vehicle report pending"
-        )
-        label = {
-            "Cool": "Comfort Cool", "Warm": "Comfort Warm",
-            "custom": "Custom cabin temperature", "off": "Climate and seats OFF",
-        }.get(action, action)
-        options = self.entry.options
-        details = ""
-        if action in ("Cool", "Warm"):
-            profile = options.get(action.lower(), {})
-            details = (
-                f" Target {profile.get('temperature', 'configured')}°C;"
-                f" driver {profile.get('driver', 'configured')};"
-                f" passenger {profile.get('passenger', 'configured')};"
-                f" steering heat {'ON' if profile.get('steering_heat') else 'OFF'}."
-            )
-        elif action == "custom":
-            details = (
-                f" Target {options.get('manual_cabin_temperature', 22)}°C."
-            )
+        success = await self.scheduled_climate.async_request_manual(action)
+        if action != "off":
+            # The scheduler sends one delayed confirmation or warning.
+            return
+        confirmed = getattr(self.climate, "off_confirmed", lambda: False)()
         self.push.emit(
-            fresh_event_id(f"manual-climate-{action}"),
-            f"Geely {label}",
-            (f"{label}: {'command accepted' if success else 'command unconfirmed'}."
-             f" {status}.{details}{duration}"),
+            fresh_event_id("manual-climate-off"),
+            "Geely Climate and seats OFF",
+            ("Vehicle reports all comfort functions OFF" if confirmed
+             else "OFF requested; vehicle report pending" if success
+             else "OFF command unconfirmed; check vehicle"),
         )
 
     async def async_resume_schedule(self):
