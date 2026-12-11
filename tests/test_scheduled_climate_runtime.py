@@ -297,6 +297,19 @@ class ScheduledClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.climate.calls, [("manual_Cool", None)])
         self.assertEqual(self.controller.manual_start_check["attempts"], 1)
 
+    async def test_restart_cancels_unsent_park_request_without_later_off(self):
+        self.report_vehicle(engine="Running", stamp=clock["now"] - timedelta(seconds=10))
+        await self.controller.async_manual_command("Cool")
+        self.assertTrue(self.entry.options["manual_climate_start_unsent"])
+        await self.controller.async_shutdown()
+        restarted = Controller(self.manual)
+        clock["now"] += timedelta(minutes=31)
+        self.report_vehicle(engine="Off", mileage=103)
+        await restarted.async_tick()
+        self.assertFalse(restarted.manual_override)
+        self.assertFalse(self.entry.options["manual_climate_start_unsent"])
+        self.assertEqual(self.climate.calls, [])
+
     async def test_manual_request_cancelled_by_new_driving_report(self):
         self.report_vehicle(engine="Running", stamp=clock["now"] - timedelta(seconds=10))
         await self.controller.async_manual_command("Cool")

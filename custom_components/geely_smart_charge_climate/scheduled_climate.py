@@ -46,6 +46,7 @@ class ScheduledClimateController:
         self._manual_off_attempts = 0
         self._manual_timer_unsub = None
         self.manual_start_check = None
+        self._discard_unsent_on_restore = self.entry.options.get("manual_climate_start_unsent") is True
         self.manual_drive_baseline = self.entry.options.get("manual_climate_drive_baseline")
         pending = self.entry.options.get("climate_pending_stop_verification")
         self._pending_stop_verification = (
@@ -150,6 +151,7 @@ class ScheduledClimateController:
             self._mark_finished(self.active["key"])
             self.active = None
         self.manual_start_check = None
+        self._discard_unsent_on_restore = False
         self.manual_drive_baseline = (
             self._parked_mileage(dt_util.now()) if action != "off" else None
         )
@@ -170,6 +172,7 @@ class ScheduledClimateController:
         self._persist(
             manual_climate_override=self.manual_override,
             manual_climate_drive_baseline=self.manual_drive_baseline,
+            manual_climate_start_unsent=False,
             manual_climate_expires_at=(
                 self.manual_expires_at.isoformat()
                 if self.manual_expires_at is not None else None
@@ -248,6 +251,7 @@ class ScheduledClimateController:
             manual_climate_override=False,
             manual_climate_expires_at=None,
             manual_climate_drive_baseline=None,
+            manual_climate_start_unsent=False,
             climate_pending_stop_verification=None,
         )
 
@@ -275,6 +279,7 @@ class ScheduledClimateController:
                     "action": action, "attempts": 0, "last_command": now,
                     "deadline": now + timedelta(minutes=5), "key": now.isoformat(),
                 }
+                self._persist(manual_climate_start_unsent=True)
                 self.manual.climate.status = "WAITING_FOR_PARK"
                 self.manual.climate.message = "Waiting for Geely to confirm the vehicle has parked"
                 self.manual._notify()
@@ -325,7 +330,8 @@ class ScheduledClimateController:
                     and now - stamp <= timedelta(minutes=2)
                     and engine == "off" and (speed is None or speed == 0)):
                 self.manual_drive_baseline = self._parked_mileage(now)
-                self._persist(manual_climate_drive_baseline=self.manual_drive_baseline)
+                self._persist(manual_climate_drive_baseline=self.manual_drive_baseline,
+                              manual_climate_start_unsent=False)
                 await self.manual.climate.apply(check["action"])
                 check["attempts"] = 1
                 check["last_command"] = dt_util.now()
@@ -436,6 +442,15 @@ class ScheduledClimateController:
                     c for c in candidates if c["kind"] != "linked"
                 ]
             available = {c["key"]: c for c in candidates}
+            if self._discard_unsent_on_restore:
+                self._discard_unsent_on_restore = False
+                self._handoff_to_driver(candidates)
+                self.status = "IDLE"
+                self.message = "Unsent manual request cancelled after restart"
+                self.manual.climate.status = "IDLE"
+                self.manual.climate.message = self.message
+                self.manual._notify()
+                return
 
             # The EX5 itself ends remote preconditioning at ignition.
             # Detect a drive before retries or expiry OFF can touch cabin
