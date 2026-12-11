@@ -2,9 +2,27 @@
 
 An early **experimental integration** for Home Assistant, designed for the **Geely EX5** using community Geely Connect telemetry. Other Geely models have not been verified.
 
-**Current build (v0.3.28 — 15.5°C minimum cabin temperature; vehicle validation ongoing):** Automatic charging is a persistent user setting, no developer Off/Monitor/Active or arm-test controls are exposed. The controller restores scheduled-charge ownership and completion history after Home Assistant restart rather than issuing a blind START. A manual charge temporarily pauses the automatic controller and restores the previously enabled preference after its confirmed end; releasing Emergency Stop restores that preference only if it was enabled. Charging-linked Cool/Warm runs whenever the specific EV Control departure day's comfort is enabled alongside its charging schedule. The separate Independent climate schedules enabled switch controls only the seven appointments on Climate Scheduler. Both functions retain manual climate priority and saved session ownership. **This is still a pre-release: verify restart recovery and climate on your own vehicle before relying on unattended operation.** Disable old charging and automatic climate controllers before testing. See [the v0.3.11 integration test plan](docs/persistent-auto-live-climate-test.md).
+**Current build (v0.3.29 — manual climate verification and drive handoff; vehicle validation ongoing):** Automatic charging is a persistent user setting, no developer Off/Monitor/Active or arm-test controls are exposed. The controller restores scheduled-charge ownership and completion history after Home Assistant restart rather than issuing a blind START. A manual charge temporarily pauses the automatic controller and restores the previously enabled preference after its confirmed end; releasing Emergency Stop restores that preference only if it was enabled. Charging-linked Cool/Warm runs whenever the specific EV Control departure day's comfort is enabled alongside its charging schedule. The separate Independent climate schedules enabled switch controls only the seven appointments on Climate Scheduler. Both functions retain manual climate priority and saved session ownership. **This is still a pre-release: verify restart recovery and climate on your own vehicle before relying on unattended operation.** Disable old charging and automatic climate controllers before testing. See [the v0.3.11 integration test plan](docs/persistent-auto-live-climate-test.md).
 
 **Public charging responsibility:** Turn **Public charging mode ON before connecting to any public charger**, and turn it OFF when returning to normal automatic charging. The integration does not detect home location or public charging automatically. When ON, automatic charging starts, unexpected-charge stops and manual charging commands from this integration are suppressed. The native switch persists across Home Assistant restarts. Existing `input_boolean.ev_public_charging_mode` installations are still honoured as an additional interlock, so both must be OFF to resume normal charging. The optional Tesla Wall Connector is never required for core control.
+
+## Climate verification and driving handoff (v0.3.29)
+
+Manual comfort starts are checked against the car's own reported timestamp
+and remote climate mode after 90 seconds, not the optimistic command result
+or locally cached target. One retry is allowed only on a fresh parked
+OFF report; a five-minute unconfirmed start warning does not remove the
+existing 30-minute safety cutoff. A reported ON is not direct confirmation
+of actual fan speed, cabin cooling or every seat actuator.
+An observed ignition/drive (or increased odometer from a recent parked
+baseline) releases manual or scheduled preconditioning ownership, cancels
+pending verification/retries and the manual expiry timer, and suppresses
+the current appointment. No automatic cabin/seat OFF is sent at handoff:
+the EX5 normally ends remote preconditioning itself at vehicle start and
+restores its own driving settings. No attempt is made to rewrite those
+settings. Drive detection depends on Geely's vehicle reports and cannot
+guarantee detection of every short trip when telemetry is unavailable.
+Charging logic and climate duration settings are unchanged.
 
 ## Minimum cabin temperature (v0.3.28)
 

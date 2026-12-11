@@ -214,6 +214,82 @@ class ScheduledClimateTests(unittest.IsolatedAsyncioTestCase):
         await restarted.async_tick()
         self.assertEqual([x[0] for x in self.climate.calls], ["on", "off"])
 
+    def report_vehicle(self, *, engine="Off", climate="off", mileage=100, speed=0, stamp=None):
+        self.manual.battery = "sensor.car_battery"
+        self.values = {
+            "sensor.car_car_reported_at": (stamp or clock["now"]).isoformat(),
+            "sensor.car_engine_state": engine,
+            "sensor.car_total_mileage": str(mileage),
+            "sensor.car_speed": str(speed),
+            "climate.car": climate,
+        }
+        self.manual._raw = lambda entity: self.values.get(entity, "off")
+
+    async def test_manual_handoff_on_drive_cancels_timer_and_retry(self):
+        self.report_vehicle()
+        await self.controller.async_manual_command("Cool")
+        alarm = alarm_events[-1]
+        clock["now"] += timedelta(minutes=2)
+        self.report_vehicle(engine="Running", climate="off", speed=25, mileage=101)
+        await self.controller.async_tick()
+        self.assertFalse(self.controller.manual_override)
+        self.assertIsNone(self.controller.manual_start_check)
+        self.assertTrue(alarm["cancelled"])
+        self.assertEqual(self.controller.status, "HANDED_OFF")
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+        clock["now"] += timedelta(minutes=31)
+        self.report_vehicle(engine="Off", mileage=101)
+        await self.controller.async_tick()
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+
+    async def test_manual_handoff_detects_missed_drive_by_odometer(self):
+        self.report_vehicle()
+        await self.controller.async_manual_command("Cool")
+        clock["now"] += timedelta(minutes=12)
+        self.report_vehicle(engine="Off", mileage=103)
+        await self.controller.async_tick()
+        self.assertFalse(self.controller.manual_override)
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+
+    async def test_manual_start_requires_fresh_car_report_after_optimism(self):
+        self.report_vehicle()
+        await self.controller.async_manual_command("Cool")
+        old = clock["now"]
+        clock["now"] += timedelta(seconds=95)
+        self.report_vehicle(climate="heat_cool", stamp=old)
+        await self.controller.async_tick()
+        self.assertIsNotNone(self.controller.manual_start_check)
+        self.assertEqual(self.push.events, [])
+        self.report_vehicle(climate="heat_cool")
+        await self.controller.async_tick()
+        self.assertIsNone(self.controller.manual_start_check)
+        self.assertEqual(len(self.push.events), 1)
+        self.assertEqual(self.climate.status, "RUNNING")
+
+    async def test_manual_start_retries_once_on_fresh_parked_off(self):
+        self.report_vehicle()
+        await self.controller.async_manual_command("Cool")
+        clock["now"] += timedelta(seconds=95)
+        self.report_vehicle(climate="off")
+        await self.controller.async_tick()
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)] * 2)
+        clock["now"] += timedelta(seconds=95)
+        self.report_vehicle(climate="off")
+        await self.controller.async_tick()
+        self.assertEqual(len(self.climate.calls), 2)
+        clock["now"] += timedelta(minutes=2)
+        self.report_vehicle(climate="off")
+        await self.controller.async_tick()
+        self.assertIsNone(self.controller.manual_start_check)
+        self.assertTrue(self.controller.manual_override)
+        self.assertEqual(len(self.push.events), 1)
+
+    async def test_manual_start_while_driving_is_blocked(self):
+        self.report_vehicle(engine="Running")
+        self.assertFalse(await self.controller.async_manual_command("Cool"))
+        self.assertEqual(self.climate.calls, [])
+        self.assertFalse(self.controller.manual_override)
+
     async def test_manual_priority_suppresses_same_appointment(self):
         self.configure_independent()
         await self.controller.async_tick()
