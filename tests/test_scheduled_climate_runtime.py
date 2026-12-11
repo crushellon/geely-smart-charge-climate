@@ -284,11 +284,44 @@ class ScheduledClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.controller.manual_override)
         self.assertEqual(len(self.push.events), 1)
 
-    async def test_manual_start_while_driving_is_blocked(self):
-        self.report_vehicle(engine="Running")
-        self.assertFalse(await self.controller.async_manual_command("Cool"))
+    async def test_press_just_after_lock_waits_for_fresh_park_report(self):
+        self.report_vehicle(engine="Running", stamp=clock["now"] - timedelta(seconds=10))
+        self.assertTrue(await self.controller.async_manual_command("Cool"))
+        self.assertEqual(self.climate.calls, [])
+        self.assertTrue(self.controller.manual_override)
+        await self.controller.async_tick()
+        self.assertEqual(self.climate.calls, [])
+        clock["now"] += timedelta(seconds=30)
+        self.report_vehicle(engine="Off")
+        await self.controller.async_tick()
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+        self.assertEqual(self.controller.manual_start_check["attempts"], 1)
+
+    async def test_manual_request_cancelled_by_new_driving_report(self):
+        self.report_vehicle(engine="Running", stamp=clock["now"] - timedelta(seconds=10))
+        await self.controller.async_manual_command("Cool")
+        clock["now"] += timedelta(seconds=30)
+        self.report_vehicle(engine="Running", speed=30, mileage=101)
+        await self.controller.async_tick()
         self.assertEqual(self.climate.calls, [])
         self.assertFalse(self.controller.manual_override)
+
+    async def test_scheduled_handoff_never_sends_expiry_off(self):
+        self.configure_independent()
+        self.report_vehicle()
+        await self.controller.async_tick()
+        self.assertIsNotNone(self.controller.active)
+        key = self.controller.active["key"]
+        clock["now"] += timedelta(minutes=5)
+        self.report_vehicle(engine="Running", speed=30, mileage=102)
+        await self.controller.async_tick()
+        self.assertIsNone(self.controller.active)
+        self.assertIn(key, self.controller.completed)
+        self.assertEqual(self.controller.status, "HANDED_OFF")
+        clock["now"] += timedelta(minutes=5)
+        self.report_vehicle(engine="Off", mileage=103)
+        await self.controller.async_tick()
+        self.assertEqual([c[0] for c in self.climate.calls], ["on"])
 
     async def test_manual_priority_suppresses_same_appointment(self):
         self.configure_independent()

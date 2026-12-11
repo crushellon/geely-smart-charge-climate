@@ -10,7 +10,9 @@ An early **experimental integration** for Home Assistant, designed for the **Gee
 
 Manual comfort starts are checked against the car's own reported timestamp
 and remote climate mode after 90 seconds, not the optimistic command result
-or locally cached target. One retry is allowed only on a fresh parked
+or locally cached target. A cached ignition-on report at button press
+queues the request until a new parked report; a new driving report cancels it.
+One retry is allowed only on a fresh parked
 OFF report; a five-minute unconfirmed start warning does not remove the
 existing 30-minute safety cutoff. A reported ON is not direct confirmation
 of actual fan speed, cabin cooling or every seat actuator.

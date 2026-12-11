@@ -256,11 +256,10 @@ class ScheduledClimateController:
         async with self._lock:
             now = dt_util.now()
             if action != "off" and (
-                    self._drive_started(now, None)
-                    or self.entry.options.get("emergency_stop", False)
+                    self.entry.options.get("emergency_stop", False)
                     or self.manual._raw("input_boolean.ev_emergency_stop") == "on"):
                 self.manual.climate.status = "BLOCKED"
-                self.manual.climate.message = "Manual comfort blocked while driving or emergency stop active"
+                self.manual.climate.message = "Manual comfort blocked by emergency stop"
                 self.manual._notify()
                 notifier = getattr(self.manual, "push", None)
                 if notifier is not None:
@@ -268,6 +267,18 @@ class ScheduledClimateController:
                                   "Geely manual comfort blocked", self.manual.climate.message)
                 return False
             self._manual_override_locked(action)
+            if action != "off" and self._drive_started(now, None):
+                # A press immediately after locking can see the last trip's
+                # ignition ON. Wait for the next real vehicle report instead
+                # of rejecting the request or sending remote climate in-drive.
+                self.manual_start_check = {
+                    "action": action, "attempts": 0, "last_command": now,
+                    "deadline": now + timedelta(minutes=5), "key": now.isoformat(),
+                }
+                self.manual.climate.status = "WAITING_FOR_PARK"
+                self.manual.climate.message = "Waiting for Geely to confirm the vehicle has parked"
+                self.manual._notify()
+                return True
             success = await self.manual.climate.apply(action)
             if action != "off":
                 finished = dt_util.now()
@@ -286,7 +297,10 @@ class ScheduledClimateController:
         if check is None:
             return
         if emergency:
-            self.manual_start_check = None
+            if check["attempts"] == 0:
+                self._handoff_to_driver([])
+            else:
+                self.manual_start_check = None
             return
         stamp, engine, speed, _mileage = self._drive_snapshot()
         elapsed = now - check["last_command"]
@@ -294,6 +308,33 @@ class ScheduledClimateController:
                  and stamp >= check["last_command"] + timedelta(seconds=60))
         reported = self.manual._raw(self.manual.climate.entities.get("climate"))
         notifier = getattr(self.manual, "push", None)
+        if check["attempts"] == 0:
+            if now >= check["deadline"]:
+                # No start was sent, so release the queued request without
+                # scheduling any OFF for an unstarted session.
+                self._handoff_to_driver([])
+                self.manual.climate.status = "ERROR"
+                self.manual.climate.message = "Manual comfort not started; parked state not confirmed"
+                if notifier is not None:
+                    notifier.emit(f"manual:climate:unconfirmed:{check['key']}",
+                                  "Geely manual comfort not started",
+                                  "No new parked vehicle report within 5 minutes.")
+                self.manual._notify()
+                return
+            if (stamp is not None and check["last_command"] < stamp <= now
+                    and now - stamp <= timedelta(minutes=2)
+                    and engine == "off" and (speed is None or speed == 0)):
+                self.manual_drive_baseline = self._parked_mileage(now)
+                self._persist(manual_climate_drive_baseline=self.manual_drive_baseline)
+                await self.manual.climate.apply(check["action"])
+                check["attempts"] = 1
+                check["last_command"] = dt_util.now()
+                check["deadline"] = min(check["last_command"] + timedelta(minutes=5),
+                                        self.manual_expires_at)
+                self.manual.climate.status = "VERIFYING"
+                self.manual.climate.message = "Waiting for fresh vehicle preconditioning feedback"
+                self.manual._notify()
+            return
         if elapsed >= timedelta(seconds=90) and fresh and reported == "heat_cool":
             self.manual_start_check = None
             self.manual.climate.status = "RUNNING"
@@ -413,6 +454,18 @@ class ScheduledClimateController:
                 except (TypeError, ValueError):
                     since = None
                 baseline = self.active.get("drive_baseline_mileage")
+            waiting_for_park = bool(self.manual_override and self.manual_start_check
+                                    and self.manual_start_check["attempts"] == 0)
+            if waiting_for_park:
+                stamp, _, _, _ = self._drive_snapshot()
+                # Only a new drive report after the press cancels this intent.
+                # The cached pre-press ignition ON is not a new drive.
+                if (stamp is not None and since is not None and stamp > since
+                        and self._drive_started(now, since, baseline)):
+                    self._handoff_to_driver(candidates)
+                    return
+                await self._verify_manual_start(now, emergency)
+                return
             if (self.manual_override or self.active) and self._drive_started(now, since, baseline):
                 self._handoff_to_driver(candidates)
                 return
@@ -522,6 +575,13 @@ class ScheduledClimateController:
                 return
 
             if self.active:
+                if self.active.get("drive_baseline_mileage") is None:
+                    stamp, _, _, _ = self._drive_snapshot()
+                    if stamp is not None and since is not None and stamp >= since:
+                        baseline = self._parked_mileage(now)
+                        if baseline is not None:
+                            self.active = {**self.active, "drive_baseline_mileage": baseline}
+                            self._persist(scheduled_climate_session=self.active)
                 key = self.active["key"]
                 if key in available and self.active.get("applied", False):
                     desired = available[key]
