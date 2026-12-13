@@ -366,12 +366,13 @@ class ScheduledClimateController:
                 self.manual.climate.message = "Waiting for fresh vehicle preconditioning feedback"
                 self.manual._notify()
             return
-        if elapsed >= timedelta(seconds=90) and fresh and reported == "heat_cool":
-            if check["action"] in ("Cool", "Warm") and not check["accessories_sent"]:
+        needs_accessories = check["action"] in ("Cool", "Warm") and not check["accessories_sent"]
+        parked = engine == "off" and (speed is None or speed == 0)
+        if (elapsed >= timedelta(seconds=90) and fresh and reported == "heat_cool"
+                and (not needs_accessories or parked) and now < check["deadline"]):
+            if needs_accessories:
                 # Leave the first cabin command alone until the car reports
                 # remote climate active. Never use Rapid Cooling or windows.
-                if engine != "off" or (speed is not None and speed > 0):
-                    return
                 check["accessories_sent"] = True
                 check["accessories_ok"] = await self.manual.climate.apply(
                     check["action"], accessories_only=True
@@ -400,11 +401,13 @@ class ScheduledClimateController:
         if now >= check["deadline"]:
             self.manual_start_check = None
             self.manual.climate.status = "ERROR"
-            self.manual.climate.message = "Manual preconditioning start not verified; 30-minute safety cutoff remains armed"
+            self.manual.climate.message = (
+                "Manual comfort not fully verified; 30-minute safety cutoff remains armed"
+            )
             if notifier is not None:
                 notifier.emit(f"manual:climate:unconfirmed:{check['key']}",
                               "Geely manual comfort not confirmed",
-                              "No fresh active preconditioning report before the verification deadline. Check vehicle.")
+                              "Manual comfort verification incomplete before deadline. Check vehicle.")
             self.manual._notify()
             return
         # Never retry solely on stale/optimistic feedback, after a drive,
