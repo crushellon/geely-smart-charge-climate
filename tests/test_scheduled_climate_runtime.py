@@ -59,9 +59,16 @@ class FakeCabin:
         self.calls = []
         self.succeed = True
         self.manual_off_succeeds = True
+        self.stages = []
+        self.refreshes = 0
 
-    async def apply(self, action):
+    async def refresh_vehicle(self):
+        self.refreshes += 1
+        return True
+
+    async def apply(self, action, *, cabin_only=False, accessories_only=False):
         self.calls.append(("manual_" + action, None))
+        self.stages.append((action, cabin_only, accessories_only))
         return self.manual_off_succeeds
 
     async def apply_scheduled(self, settings):
@@ -262,9 +269,31 @@ class ScheduledClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.push.events, [])
         self.report_vehicle(climate="heat_cool")
         await self.controller.async_tick()
+        self.assertIsNotNone(self.controller.manual_start_check)
+        self.assertEqual(self.climate.stages, [
+            ("Cool", True, False), ("Cool", False, True)
+        ])
+        self.assertEqual(self.push.events, [])
+        clock["now"] += timedelta(seconds=95)
+        self.report_vehicle(climate="heat_cool")
+        await self.controller.async_tick()
         self.assertIsNone(self.controller.manual_start_check)
         self.assertEqual(len(self.push.events), 1)
         self.assertEqual(self.climate.status, "RUNNING")
+
+    async def test_manual_refresh_is_bounded_and_not_sent_immediately(self):
+        self.report_vehicle()
+        await self.controller.async_manual_command("Cool")
+        self.assertEqual(self.climate.refreshes, 0)
+        clock["now"] += timedelta(seconds=35)
+        await self.controller.async_tick()
+        self.assertEqual(self.climate.refreshes, 1)
+        await self.controller.async_tick()
+        self.assertEqual(self.climate.refreshes, 1)
+        for _ in range(5):
+            clock["now"] += timedelta(seconds=60)
+            await self.controller.async_tick()
+        self.assertLessEqual(self.climate.refreshes, 4)
 
     async def test_manual_start_retries_once_on_fresh_parked_off(self):
         self.report_vehicle()
