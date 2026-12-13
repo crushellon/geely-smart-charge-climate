@@ -9,6 +9,7 @@ import logging
 
 from .comfort import get_value
 from .comfort_display import get_seat_mode
+from .discovery import discover_refresh_button
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -136,8 +137,22 @@ class ManualClimateController:
             wheel = await self._request("switch", "turn_off", self.entities["steering"])
             return main and driver and passenger and wheel
 
-    async def apply(self, action):
-        """Apply Cool/Warm/custom/off only when explicitly requested."""
+    async def refresh_vehicle(self):
+        """Optional read-back through the selected Geely vehicle's refresh button."""
+        entity = discover_refresh_button(self.hass, self.entry.data["battery_entity"])
+        if not entity:
+            return False
+        try:
+            await asyncio.wait_for(self.hass.services.async_call(
+                "button", "press", {"entity_id": entity}, blocking=True,
+            ), timeout=25)
+            return True
+        except Exception:
+            _LOGGER.exception("Manual comfort vehicle refresh failed")
+            return False
+
+    async def apply(self, action, *, cabin_only=False, accessories_only=False):
+        """Apply explicit comfort, optionally in separate cabin/accessory stages."""
         if action not in ("Cool", "Warm", "custom", "off"):
             raise ValueError("Unsupported manual climate action")
         async with self._lock:
@@ -170,11 +185,11 @@ class ManualClimateController:
                     if action == "custom"
                     else get_value(self.entry.options, action.lower(), "temperature")
                 )
-                main_ok = await self._request(
+                main_ok = True if accessories_only else await self._request(
                     "climate", "set_temperature", climate,
                     temperature=float(temp), hvac_mode="heat_cool",
                 )
-                if main_ok and action in ("Cool", "Warm"):
+                if main_ok and not cabin_only and action in ("Cool", "Warm"):
                     driver_ok = await self._seat(
                         "driver", get_seat_mode(self.entry.options, action.lower(), "driver"),
                         activating=True,

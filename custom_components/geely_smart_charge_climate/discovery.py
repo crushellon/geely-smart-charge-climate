@@ -152,3 +152,27 @@ def discover_charging_power_entity(hass: HomeAssistant, battery_entity: str) -> 
     if battery.device_id and candidate.device_id and battery.device_id != candidate.device_id:
         return None
     return candidate.entity_id
+
+
+def discover_refresh_button(hass: HomeAssistant, battery_entity: str) -> str | None:
+    """Resolve the native Geely Refresh Data button on this exact device.
+
+    Match registry identity rather than guessing a renamed button's entity ID.
+    Missing/disabled/ambiguous buttons are optional; normal polling remains.
+    """
+    registry = er.async_get(hass)
+    battery = registry.async_get(battery_entity)
+    if battery is None or not battery.device_id:
+        return None
+    owner = _geely_entry_id(hass, battery)
+    if owner is None:
+        return None
+    matches = [
+        entity.entity_id for entity in registry.entities.values()
+        if entity.entity_id.startswith("button.")
+        and entity.disabled_by is None
+        and entity.device_id == battery.device_id
+        and _geely_entry_id(hass, entity) == owner
+        and entity.unique_id.endswith("_btn_refresh")
+    ]
+    return matches[0] if len(matches) == 1 else None

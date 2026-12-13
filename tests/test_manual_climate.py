@@ -116,6 +116,24 @@ class ManualClimateTests(unittest.IsolatedAsyncioTestCase):
             "temperature": 15.5, "hvac_mode": "heat_cool",
         }), self.services.calls)
 
+    async def test_manual_stages_preserve_custom_profile_without_window_commands(self):
+        self.entry.options["cool"]["temperature"] = 15.5
+        self.assertTrue(await self.control.apply("Cool", cabin_only=True))
+        self.assertEqual(self.services.calls, [("climate", "set_temperature", {
+            "entity_id": self.vehicle["climate"],
+            "temperature": 15.5, "hvac_mode": "heat_cool",
+        })])
+        self.services.calls.clear()
+        self.assertTrue(await self.control.apply("Cool", accessories_only=True))
+        self.assertEqual(self.services.calls, [
+            ("select", "select_option", {
+                "entity_id": self.vehicle["driver_vent"], "option": "High",
+            }),
+            ("select", "select_option", {
+                "entity_id": self.vehicle["passenger_vent"], "option": "Low",
+            }),
+        ])
+
     async def test_busy_command_retries_and_succeeds(self):
         original = self.services.async_call
         attempts = []
