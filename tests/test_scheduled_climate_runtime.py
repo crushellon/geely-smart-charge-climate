@@ -66,9 +66,9 @@ class FakeCabin:
         self.refreshes += 1
         return True
 
-    async def apply(self, action, *, cabin_only=False, accessories_only=False):
+    async def apply(self, action):
         self.calls.append(("manual_" + action, None))
-        self.stages.append((action, cabin_only, accessories_only))
+        self.stages.append(action)
         return self.manual_off_succeeds
 
     async def apply_scheduled(self, settings):
@@ -269,23 +269,54 @@ class ScheduledClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.push.events, [])
         self.report_vehicle(climate="heat_cool")
         await self.controller.async_tick()
-        self.assertIsNotNone(self.controller.manual_start_check)
-        self.assertEqual(self.climate.stages, [
-            ("Cool", True, False), ("Cool", False, True)
-        ])
-        self.assertEqual(self.push.events, [])
-        clock["now"] += timedelta(seconds=95)
-        self.report_vehicle(climate="heat_cool")
-        await self.controller.async_tick()
         self.assertIsNone(self.controller.manual_start_check)
+        self.assertEqual(self.climate.stages, ["Cool"])
         self.assertEqual(len(self.push.events), 1)
         self.assertEqual(self.climate.status, "RUNNING")
+
+    async def test_manual_profile_reports_temperature_from_fresh_snapshot_without_extra_writes(self):
+        self.report_vehicle()
+        self.values["sensor.car_interior_temperature"] = "40"
+        await self.controller.async_manual_command("Cool")
+        clock["now"] += timedelta(seconds=70)
+        self.report_vehicle(climate="heat_cool")
+        self.values["sensor.car_interior_temperature"] = "36"
+        await self.controller.async_tick()
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+        self.assertEqual(self.climate.refreshes, 0)
+        self.assertIn("40 → 36°C", self.climate.message)
+        self.assertEqual(self.climate.status, "RUNNING")
+
+    async def test_drive_discovered_during_refresh_does_not_send_off(self):
+        self.report_vehicle()
+        await self.controller.async_manual_command("Cool")
+        clock["now"] += timedelta(seconds=70)
+        async def discover_drive():
+            self.report_vehicle(engine="Running", speed=30, mileage=101)
+            return True
+        self.climate.refresh_vehicle = discover_drive
+        await self.controller.async_tick()
+        self.assertFalse(self.controller.manual_override)
+        self.assertEqual(self.controller.status, "HANDED_OFF")
+        self.assertEqual(self.climate.calls, [("manual_Cool", None)])
+
+    async def test_drive_discovered_during_queued_refresh_cancels_unsent_profile(self):
+        self.report_vehicle(engine="Running", stamp=clock["now"] - timedelta(seconds=10))
+        await self.controller.async_manual_command("Cool")
+        clock["now"] += timedelta(seconds=35)
+        async def discover_drive():
+            self.report_vehicle(engine="Running", speed=30, mileage=101)
+            return True
+        self.climate.refresh_vehicle = discover_drive
+        await self.controller.async_tick()
+        self.assertFalse(self.controller.manual_override)
+        self.assertEqual(self.climate.calls, [])
 
     async def test_manual_refresh_is_bounded_and_not_sent_immediately(self):
         self.report_vehicle()
         await self.controller.async_manual_command("Cool")
         self.assertEqual(self.climate.refreshes, 0)
-        clock["now"] += timedelta(seconds=35)
+        clock["now"] += timedelta(seconds=65)
         await self.controller.async_tick()
         self.assertEqual(self.climate.refreshes, 1)
         await self.controller.async_tick()
@@ -293,7 +324,7 @@ class ScheduledClimateTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             clock["now"] += timedelta(seconds=60)
             await self.controller.async_tick()
-        self.assertLessEqual(self.climate.refreshes, 4)
+        self.assertLessEqual(self.climate.refreshes, 3)
 
     async def test_manual_start_retries_once_on_fresh_parked_off(self):
         self.report_vehicle()

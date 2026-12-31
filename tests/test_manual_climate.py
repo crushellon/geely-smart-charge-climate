@@ -116,16 +116,14 @@ class ManualClimateTests(unittest.IsolatedAsyncioTestCase):
             "temperature": 15.5, "hvac_mode": "heat_cool",
         }), self.services.calls)
 
-    async def test_manual_stages_preserve_custom_profile_without_window_commands(self):
+    async def test_manual_profile_uses_one_temperature_command_then_selected_seats(self):
         self.entry.options["cool"]["temperature"] = 15.5
-        self.assertTrue(await self.control.apply("Cool", cabin_only=True))
-        self.assertEqual(self.services.calls, [("climate", "set_temperature", {
-            "entity_id": self.vehicle["climate"],
-            "temperature": 15.5, "hvac_mode": "heat_cool",
-        })])
-        self.services.calls.clear()
-        self.assertTrue(await self.control.apply("Cool", accessories_only=True))
+        self.assertTrue(await self.control.apply("Cool"))
         self.assertEqual(self.services.calls, [
+            ("climate", "set_temperature", {
+                "entity_id": self.vehicle["climate"], "temperature": 15.5,
+                "hvac_mode": "heat_cool",
+            }),
             ("select", "select_option", {
                 "entity_id": self.vehicle["driver_vent"], "option": "High",
             }),
@@ -133,6 +131,21 @@ class ManualClimateTests(unittest.IsolatedAsyncioTestCase):
                 "entity_id": self.vehicle["passenger_vent"], "option": "Low",
             }),
         ])
+
+    async def test_structured_geely_busy_error_retries_even_without_english_message(self):
+        original = self.services.async_call
+        attempts = []
+        async def busy_once(domain, action, data, blocking):
+            attempts.append(data["entity_id"])
+            if len(attempts) == 1:
+                error = RuntimeError("Vehicle busy")
+                error.translation_domain = "geely_connect"
+                error.translation_key = "car_busy"
+                raise error
+            await original(domain, action, data, blocking)
+        self.services.async_call = busy_once
+        self.assertTrue(await self.control.apply("Cool"))
+        self.assertEqual(attempts[:2], [self.vehicle["climate"]] * 2)
 
     async def test_busy_command_retries_and_succeeds(self):
         original = self.services.async_call

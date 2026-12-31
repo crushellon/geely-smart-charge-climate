@@ -69,9 +69,13 @@ class ManualClimateController:
                 # This exact Geely rejection means the previous vehicle
                 # request is still executing. Retry only this known transient
                 # condition; do not blindly resend unrelated failures.
-                if ("last request has not yet been executed" in str(exc).lower()
-                        and attempt < 2):
-                    await asyncio.sleep(5 * (attempt + 1))
+                busy = (
+                    (getattr(exc, "translation_domain", None) == "geely_connect"
+                     and getattr(exc, "translation_key", None) == "car_busy")
+                    or "last request has not yet been executed" in str(exc).lower()
+                )
+                if busy and attempt < 2:
+                    await asyncio.sleep(10 * (attempt + 1))
                     continue
                 _LOGGER.exception("Geely climate command failed for %s", entity)
                 # Even a failed response may leave a prior request executing.
@@ -79,7 +83,7 @@ class ManualClimateController:
                 return False
             # A cloud acknowledgement is not execution. Pace every write,
             # including each individual seat mode and steering command.
-            await asyncio.sleep(3)
+            await asyncio.sleep(10 if domain == "climate" and service == "set_temperature" else 3)
             return True
         return False
 
@@ -103,39 +107,40 @@ class ManualClimateController:
         # service request; a missing seat control is not proof of shutdown.
         return left and right
 
-    async def apply_scheduled(self, settings):
-        """Apply one approved scheduled comfort session.
+    async def _start_profile(self, settings):
+        """One temperature command, then paced seat and wheel commands."""
+        if not await self._request(
+            "climate", "set_temperature", self.entities.get("climate"),
+            temperature=float(settings["temperature"]), hvac_mode="heat_cool",
+        ):
+            return False
+        if "driver_seat" not in settings:  # Custom temperature is cabin-only.
+            return True
+        driver = await self._seat("driver", settings["driver_seat"], activating=True)
+        passenger = await self._seat("passenger", settings["passenger_seat"], activating=True)
+        wheel = await self._request(
+            "switch", "turn_on" if settings["steering_heat"] else "turn_off",
+            self.entities["steering"], skip_off=not settings["steering_heat"],
+        )
+        return driver and passenger and wheel
 
-        Serialises with manually requested climate so seat/steering commands
-        cannot interleave. Neither method controls the charging switch.
-        """
+    async def _stop_profile(self):
+        """Attempt every OFF even if one actuator is missing or fails."""
+        main = await self._request("climate", "turn_off", self.entities.get("climate"))
+        if not self.entities:
+            return False
+        driver = await self._seat("driver", "Off")
+        passenger = await self._seat("passenger", "Off")
+        wheel = await self._request("switch", "turn_off", self.entities["steering"])
+        return main and driver and passenger and wheel
+
+    async def apply_scheduled(self, settings):
         async with self._lock:
-            climate = self.entities.get("climate")
-            if not climate:
-                return False
-            main = await self._request(
-                "climate", "set_temperature", climate,
-                temperature=float(settings["temperature"]), hvac_mode="heat_cool",
-            )
-            if not main:
-                return False
-            driver = await self._seat("driver", settings["driver_seat"], activating=True)
-            passenger = await self._seat("passenger", settings["passenger_seat"], activating=True)
-            wheel = await self._request(
-                "switch", "turn_on" if settings["steering_heat"] else "turn_off",
-                self.entities["steering"], skip_off=not settings["steering_heat"],
-            )
-            return main and driver and passenger and wheel
+            return await self._start_profile(settings)
 
     async def stop_scheduled(self):
-        """Turn off scheduled cabin, both seats and wheel without touching EV charging."""
         async with self._lock:
-            climate = self.entities.get("climate")
-            main = await self._request("climate", "turn_off", climate)
-            driver = await self._seat("driver", "Off")
-            passenger = await self._seat("passenger", "Off")
-            wheel = await self._request("switch", "turn_off", self.entities["steering"])
-            return main and driver and passenger and wheel
+            return await self._stop_profile()
 
     async def refresh_vehicle(self):
         """Optional read-back through the selected Geely vehicle's refresh button."""
@@ -151,63 +156,39 @@ class ManualClimateController:
             _LOGGER.exception("Manual comfort vehicle refresh failed")
             return False
 
-    async def apply(self, action, *, cabin_only=False, accessories_only=False):
-        """Apply explicit comfort, optionally in separate cabin/accessory stages."""
+    async def apply(self, action):
+        """Manual and scheduled comfort use the same direct service sequence."""
         if action not in ("Cool", "Warm", "custom", "off"):
             raise ValueError("Unsupported manual climate action")
         async with self._lock:
             climate = self.entities.get("climate")
-            if (not climate or self.hass.states.get(climate) is None):
-                if action != "off":
-                    self.status = "UNAVAILABLE"
-                    self.message = "Geely climate entity not detected for this vehicle"
-                    self.notify()
-                    return False
-                # Even if the main cabin entity is temporarily missing,
-                # still request OFF on seat heat/vent and steering wheel.
-                # The overall OFF is unconfirmed and will be retried.
+            if action != "off" and (not climate or self.hass.states.get(climate) is None):
+                self.status = "UNAVAILABLE"
+                self.message = "Geely climate entity not detected for this vehicle"
+                self.notify()
+                return False
             self.status = "REQUESTING"
             self.message = f"Sending manual {action} climate request"
             self.notify()
             if action == "off":
-                cabin_ok = await self._request("climate", "turn_off", climate)
-                driver_ok = await self._seat("driver", "Off")
-                passenger_ok = await self._seat("passenger", "Off")
-                wheel_ok = await self._request(
-                    "switch", "turn_off", self.entities["steering"]
-                )
-                # Continue sending every OFF even if an earlier actuator
-                # failed. The 30m owner can retry an incomplete shutdown.
-                main_ok = cabin_ok and driver_ok and passenger_ok and wheel_ok
+                ok = await self._stop_profile()
+            elif action == "custom":
+                ok = await self._start_profile({
+                    "temperature": self.entry.options.get("manual_cabin_temperature", 22.0),
+                })
             else:
-                temp = (
-                    self.entry.options.get("manual_cabin_temperature", 22.0)
-                    if action == "custom"
-                    else get_value(self.entry.options, action.lower(), "temperature")
-                )
-                main_ok = True if accessories_only else await self._request(
-                    "climate", "set_temperature", climate,
-                    temperature=float(temp), hvac_mode="heat_cool",
-                )
-                if main_ok and not cabin_only and action in ("Cool", "Warm"):
-                    driver_ok = await self._seat(
-                        "driver", get_seat_mode(self.entry.options, action.lower(), "driver"),
-                        activating=True,
-                    )
-                    passenger_ok = await self._seat(
-                        "passenger", get_seat_mode(self.entry.options, action.lower(), "passenger"),
-                        activating=True,
-                    )
-                    wheel = bool(get_value(self.entry.options, action.lower(), "steering_heat"))
-                    wheel_ok = await self._request(
-                        "switch", "turn_on" if wheel else "turn_off",
-                        self.entities["steering"], skip_off=not wheel,
-                    )
-                    main_ok = main_ok and driver_ok and passenger_ok and wheel_ok
-            self.status = "REQUESTED" if main_ok else "ERROR"
+                profile = action.lower()
+                options = self.entry.options
+                ok = await self._start_profile({
+                    "temperature": get_value(options, profile, "temperature"),
+                    "driver_seat": get_seat_mode(options, profile, "driver"),
+                    "passenger_seat": get_seat_mode(options, profile, "passenger"),
+                    "steering_heat": bool(get_value(options, profile, "steering_heat")),
+                })
+            self.status = "REQUESTED" if ok else "ERROR"
             self.message = (
                 f"Manual {action} climate commands sent; vehicle feedback pending"
-                if main_ok else "Climate request failed or Geely entity unavailable"
+                if ok else "Climate request failed or Geely entity unavailable"
             )
             self.notify()
-            return main_ok
+            return ok

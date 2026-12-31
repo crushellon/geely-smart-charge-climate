@@ -271,157 +271,137 @@ class ScheduledClimateController:
                                   "Geely manual comfort blocked", self.manual.climate.message)
                 return False
             self._manual_override_locked(action)
-            if action != "off" and self._drive_started(now, None):
-                # A press immediately after locking can see the last trip's
-                # ignition ON. Wait for the next real vehicle report instead
-                # of rejecting the request or sending remote climate in-drive.
-                self.manual_start_check = {
-                    "action": action, "attempts": 0, "last_command": now,
-                    "deadline": now + timedelta(minutes=5), "key": now.isoformat(),
-                    "refresh_attempts": 0, "last_refresh": None,
-                    "accessories_sent": False, "accessories_ok": True,
-                }
+            if action == "off":
+                return await self.manual.climate.apply(action)
+            # Queue only when recent ignition/speed suggests the car is in use.
+            # A just-locked EX5 can still report the previous trip.
+            self.manual_start_check = {
+                "action": action, "attempts": 0, "last_command": now,
+                "deadline": now + timedelta(minutes=5), "key": now.isoformat(),
+                "refresh_attempts": 0, "last_refresh": None,
+            }
+            if self._drive_started(now, None):
                 self._persist(manual_climate_start_unsent=True)
                 self.manual.climate.status = "WAITING_FOR_PARK"
                 self.manual.climate.message = "Waiting for Geely to confirm the vehicle has parked"
                 self.manual._notify()
                 return True
-            success = await self.manual.climate.apply(action, cabin_only=action != "off")
-            if action != "off":
-                finished = dt_util.now()
-                self.manual_start_check = {
-                    "action": action, "attempts": 1, "last_command": finished,
-                    "deadline": min(finished + timedelta(minutes=5), self.manual_expires_at),
-                    "key": now.isoformat(),
-                    "refresh_attempts": 0, "last_refresh": None,
-                    "accessories_sent": False, "accessories_ok": True,
-                }
-                self.manual.climate.status = "VERIFYING"
-                self.manual.climate.message = "Waiting for fresh vehicle preconditioning feedback"
-                self.manual._notify()
-            return success
+            return await self._send_manual_profile(self.manual_start_check)
+
+    async def _send_manual_profile(self, check):
+        """Send the whole saved profile once; the verifier may retry it once."""
+        check["attempts"] += 1
+        check["sent_at"] = dt_util.now()
+        if check["attempts"] == 1:
+            stamp, _, _, _ = self._drive_snapshot()
+            if stamp is not None and timedelta(0) <= check["sent_at"] - stamp <= timedelta(minutes=2):
+                check["initial_temp"] = self._cabin_temperature()
+        self._persist(manual_climate_start_unsent=False)
+        check["accepted"] = await self.manual.climate.apply(check["action"])
+        check["last_command"] = dt_util.now()
+        if check["attempts"] == 1:
+            check["deadline"] = min(check["last_command"] + timedelta(minutes=5),
+                                    self.manual_expires_at)
+        self.manual.climate.status = "VERIFYING"
+        self.manual.climate.message = "Comfort profile sent; waiting for fresh vehicle feedback"
+        self.manual._notify()
+        return check["accepted"]
+
+    def _cabin_temperature(self):
+        battery = getattr(self.manual, "battery", "")
+        if battery.startswith("sensor.") and battery.endswith("_battery"):
+            try:
+                temp = float(self.manual._raw(battery[:-len("_battery")] + "_interior_temperature"))
+                if -40 <= temp <= 80:
+                    return temp
+            except (TypeError, ValueError):
+                pass
+        return None
 
     async def _verify_manual_start(self, now, emergency):
         check = self.manual_start_check
         if check is None:
             return
-        if emergency:
-            if check["attempts"] == 0:
-                self._handoff_to_driver([])
-            else:
-                self.manual_start_check = None
-            return
-        # Normal parked polling can back off for many minutes. Request a
-        # bounded number of explicit read-backs only during a user request.
-        # This may wake the car; never poll continuously at idle.
-        last_refresh = check["last_refresh"]
-        if (check["refresh_attempts"] < 4
+        since = datetime.fromisoformat(check["key"])
+        # Only force a fresh read when necessary. An ordinary Geely poll
+        # that already provides a usable report needs no extra wake request.
+        elapsed = now - check["last_command"]
+        stamp, engine, speed, _ = self._drive_snapshot()
+        fresh = stamp is not None and timedelta(0) <= now - stamp <= timedelta(minutes=2)
+        reported = self.manual._raw(self.manual.climate.entities.get("climate"))
+        sent = check["attempts"] > 0
+        valid = fresh and stamp > (check.get("sent_at", since))
+        ready = elapsed >= timedelta(seconds=60 if sent else 30)
+        if (not emergency and ready and (not valid or (
+                    sent and reported == "off" and stamp < check["last_command"]))
                 and now < check["deadline"]
-                and now - check["last_command"] >= timedelta(seconds=30)
-                and (last_refresh is None or now - last_refresh >= timedelta(seconds=60))):
+                and check["refresh_attempts"] < 3
+                and (check["last_refresh"] is None
+                     or now - check["last_refresh"] >= timedelta(seconds=60))):
             check["refresh_attempts"] += 1
             check["last_refresh"] = now
             await self.manual.climate.refresh_vehicle()
             now = dt_util.now()
-        stamp, engine, speed, _mileage = self._drive_snapshot()
-        since = datetime.fromisoformat(check["key"])
-        if (check["attempts"] > 0
-                and self._drive_started(now, since, self.manual_drive_baseline)):
+            stamp, engine, speed, _ = self._drive_snapshot()
+            valid = (stamp is not None and timedelta(0) <= now - stamp <= timedelta(minutes=2)
+                     and stamp > check.get("sent_at", since))
+            reported = self.manual._raw(self.manual.climate.entities.get("climate"))
+        if self._drive_started(now, since, self.manual_drive_baseline) and (sent or stamp > since):
             self._handoff_to_driver(candidate_windows(now, self.entry.options))
             return
-        if (self.entry.options.get("emergency_stop", False)
+        if (emergency or self.entry.options.get("emergency_stop", False)
                 or self.manual._raw("input_boolean.ev_emergency_stop") == "on"):
-            self.manual_start_check = None
-            return
-        elapsed = now - check["last_command"]
-        fresh = (stamp is not None and timedelta(0) <= now - stamp <= timedelta(minutes=2)
-                 and stamp >= check["last_command"] + timedelta(seconds=60))
-        reported = self.manual._raw(self.manual.climate.entities.get("climate"))
-        notifier = getattr(self.manual, "push", None)
-        if check["attempts"] == 0:
-            if now >= check["deadline"]:
-                # No start was sent, so release the queued request without
-                # scheduling any OFF for an unstarted session.
+            if not sent:
                 self._handoff_to_driver([])
-                self.manual.climate.status = "ERROR"
-                self.manual.climate.message = "Manual comfort not started; parked state not confirmed"
-                if notifier is not None:
-                    notifier.emit(f"manual:climate:unconfirmed:{check['key']}",
-                                  "Geely manual comfort not started",
-                                  "No new parked vehicle report within 5 minutes.")
-                self.manual._notify()
-                return
-            if (stamp is not None and check["last_command"] < stamp <= now
-                    and now - stamp <= timedelta(minutes=2)
-                    and engine == "off" and (speed is None or speed == 0)):
-                self.manual_drive_baseline = self._parked_mileage(now)
-                self._persist(manual_climate_drive_baseline=self.manual_drive_baseline,
-                              manual_climate_start_unsent=False)
-                await self.manual.climate.apply(check["action"], cabin_only=True)
-                check["attempts"] = 1
-                check["last_command"] = dt_util.now()
-                check["deadline"] = min(check["last_command"] + timedelta(minutes=5),
-                                        self.manual_expires_at)
-                self.manual.climate.status = "VERIFYING"
-                self.manual.climate.message = "Waiting for fresh vehicle preconditioning feedback"
-                self.manual._notify()
+            else:
+                self.manual_start_check = None
             return
-        needs_accessories = check["action"] in ("Cool", "Warm") and not check["accessories_sent"]
         parked = engine == "off" and (speed is None or speed == 0)
-        if (elapsed >= timedelta(seconds=90) and fresh and reported == "heat_cool"
-                and (not needs_accessories or parked) and now < check["deadline"]):
-            if needs_accessories:
-                # Leave the first cabin command alone until the car reports
-                # remote climate active. Never use Rapid Cooling or windows.
-                check["accessories_sent"] = True
-                check["accessories_ok"] = await self.manual.climate.apply(
-                    check["action"], accessories_only=True
-                )
-                check["last_command"] = dt_util.now()
-                check["deadline"] = min(check["last_command"] + timedelta(minutes=3),
-                                        self.manual_expires_at)
-                self.manual.climate.status = "VERIFYING"
-                self.manual.climate.message = "Cabin active; comfort settings sent; rechecking cabin"
-                self.manual._notify()
-                return
+        notifier = getattr(self.manual, "push", None)
+        if not sent and valid and parked and now < check["deadline"]:
+            self.manual_drive_baseline = self._parked_mileage(now)
+            self._persist(manual_climate_drive_baseline=self.manual_drive_baseline)
+            await self._send_manual_profile(check)
+            return
+        if sent and valid and ready and reported == "heat_cool" and now < check["deadline"]:
             self.manual_start_check = None
-            self.manual.climate.status = "RUNNING" if check["accessories_ok"] else "ERROR"
+            self.manual.climate.status = "RUNNING" if check["accepted"] else "ERROR"
+            temp = self._cabin_temperature()
+            initial = check.get("initial_temp")
+            detail = (f"; reported cabin {initial:g} → {temp:g}°C" if initial is not None and temp is not None
+                      else f"; reported cabin {temp:g}°C" if temp is not None else "")
             self.manual.climate.message = (
-                "Geely reports remote preconditioning active"
-                if check["accessories_ok"] else
-                "Cabin active; some seat or steering commands unconfirmed"
+                "Geely reports remote climate active" + detail
+                + ("" if check["accepted"] else "; some profile commands unconfirmed")
             )
             if notifier is not None:
                 notifier.emit(f"manual:climate:started:{check['key']}",
-                              "Geely manual comfort started" if check["accessories_ok"]
+                              "Geely manual comfort started" if check["accepted"]
                               else "Geely manual comfort partly unconfirmed",
                               f"{check['action']} · {self.manual.climate.message}.")
             self.manual._notify()
             return
         if now >= check["deadline"]:
-            self.manual_start_check = None
+            if not sent:
+                self._handoff_to_driver([])
+            else:
+                self.manual_start_check = None
             self.manual.climate.status = "ERROR"
             self.manual.climate.message = (
-                "Manual comfort not fully verified; 30-minute safety cutoff remains armed"
+                "Manual comfort not confirmed; 30-minute safety cutoff remains armed"
+                if sent else "Manual comfort not sent; parked state not confirmed"
             )
             if notifier is not None:
                 notifier.emit(f"manual:climate:unconfirmed:{check['key']}",
-                              "Geely manual comfort not confirmed",
-                              "Manual comfort verification incomplete before deadline. Check vehicle.")
+                              "Geely manual comfort not confirmed", self.manual.climate.message)
             self.manual._notify()
             return
-        # Never retry solely on stale/optimistic feedback, after a drive,
-        # or without a fresh parked state. One retry preserves the profile.
-        if (elapsed >= timedelta(seconds=90) and fresh and reported == "off"
-                and engine == "off" and (speed is None or speed == 0)
-                and check["attempts"] < 2
-                and now + timedelta(seconds=90) < check["deadline"]):
-            check["attempts"] += 1
-            await self.manual.climate.apply(check["action"], cabin_only=True)
-            check["last_command"] = dt_util.now()
-            self.manual.climate.status = "VERIFYING"
-            self.manual.climate.message = "Retried manual preconditioning; awaiting fresh vehicle report"
-            self.manual._notify()
+        # Retry the same direct profile once, only after an actual, new parked
+        # OFF report obtained after the command sequence and settling time.
+        if (sent and elapsed >= timedelta(seconds=90) and valid and parked
+                and reported == "off" and stamp >= check["last_command"]
+                and check["attempts"] == 1 and now + timedelta(seconds=90) < check["deadline"]):
+            await self._send_manual_profile(check)
 
     def _verify_scheduled_stop(self, now):
         """Silence successful scheduled OFF; alert after delayed cloud feedback.
@@ -550,6 +530,8 @@ class ScheduledClimateController:
                             self._persist(manual_climate_drive_baseline=baseline)
                 if self.manual_expires_at is not None and now < self.manual_expires_at:
                     await self._verify_manual_start(now, emergency)
+                    if not self.manual_override:
+                        return
                 else:
                     self.manual_start_check = None
 
