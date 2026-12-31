@@ -2,25 +2,31 @@
 
 An early **experimental integration** for Home Assistant, designed for the **Geely EX5** using community Geely Connect telemetry. Other Geely models have not been verified.
 
-**Current build (v0.3.30 — staged custom manual comfort; vehicle validation ongoing):** Automatic charging is a persistent user setting, no developer Off/Monitor/Active or arm-test controls are exposed. The controller restores scheduled-charge ownership and completion history after Home Assistant restart rather than issuing a blind START. A manual charge temporarily pauses the automatic controller and restores the previously enabled preference after its confirmed end; releasing Emergency Stop restores that preference only if it was enabled. Charging-linked Cool/Warm runs whenever the specific EV Control departure day's comfort is enabled alongside its charging schedule. The separate Independent climate schedules enabled switch controls only the seven appointments on Climate Scheduler. Both functions retain manual climate priority and saved session ownership. **This is still a pre-release: verify restart recovery and climate on your own vehicle before relying on unattended operation.** Disable old charging and automatic climate controllers before testing. See [the v0.3.11 integration test plan](docs/persistent-auto-live-climate-test.md).
+**Current build (v0.3.31 — direct comfort profiles; vehicle validation ongoing):** Automatic charging is a persistent user setting, no developer Off/Monitor/Active or arm-test controls are exposed. The controller restores scheduled-charge ownership and completion history after Home Assistant restart rather than issuing a blind START. A manual charge temporarily pauses the automatic controller and restores the previously enabled preference after its confirmed end; releasing Emergency Stop restores that preference only if it was enabled. Charging-linked Cool/Warm runs whenever the specific EV Control departure day's comfort is enabled alongside its charging schedule. The separate Independent climate schedules enabled switch controls only the seven appointments on Climate Scheduler. Both functions retain manual climate priority and saved session ownership. **This is still a pre-release: verify restart recovery and climate on your own vehicle before relying on unattended operation.** Disable old charging and automatic climate controllers before testing. See [the v0.3.11 integration test plan](docs/persistent-auto-live-climate-test.md).
 
 **Public charging responsibility:** Turn **Public charging mode ON before connecting to any public charger**, and turn it OFF when returning to normal automatic charging. The integration does not detect home location or public charging automatically. When ON, automatic charging starts, unexpected-charge stops and manual charging commands from this integration are suppressed. The native switch persists across Home Assistant restarts. Existing `input_boolean.ev_public_charging_mode` installations are still honoured as an additional interlock, so both must be OFF to resume normal charging. The optional Tesla Wall Connector is never required for core control.
 
-## Staged manual comfort (v0.3.30)
+## Direct comfort profiles (v0.3.31)
 
-Manual Cool/Warm sends the saved temperature first, with no seat or steering
-commands until a fresh parked report confirms remote cabin activation.
-Then the configured seat/steering settings are sent separately and the
-cabin is checked again before a success notification. A cabin retry never
-replays the full profile. No Rapid Cooling preset or window commands are
-used. Manual custom temperature remains cabin-only. During verification
-only, up to four optional native Geely Refresh Data button presses are
-spaced at least 60 seconds apart, starting no earlier than 30 seconds after
-the command. These reads may wake the vehicle. The button is discovered by
-the selected Geely device's registry identity; absent/ambiguous sources use
-normal polling. The original 30-minute cutoff and drive handoff remain.
-This is a reported cabin-mode check, not independent physical cooling or
-seat verification. Scheduled comfort execution and charging are unchanged.
+Manual and scheduled climate share one direct command sequence: saved cabin
+temperature, a short settling pause, then the selected seats and steering
+wheel. No rapid preset or window commands. Manual custom temperature stays
+cabin-only. Geely Connect v1.71+ structured busy errors are recognised, with
+legacy English error handling retained. Known busy responses allow two paced
+retries, not indefinite resends.
+
+Manual starts no longer wait for a separate cabin confirmation before sending
+seat commands. After settling, one fresh vehicle report can confirm that
+Geely reports remote climate active; the reported cabin temperature and
+change are shown when available, not treated as physical proof. If the car
+freshly reports OFF while parked after 90 seconds, the same profile can be
+retried once. Up to three optional refresh requests are made only if usable
+feedback is absent, at least 60 seconds apart, during verification; they can
+wake the vehicle. A stale ignition-on report still queues until parked.
+The five-minute verification deadline, original absolute 30-minute cutoff
+and driving handoff remain. A drive discovered during refresh cancels
+pending commands without sending OFF. Existing scheduled timing and charging
+logic are deliberately unchanged for this vehicle test.
 
 ## Climate verification and driving handoff (v0.3.29)
 
